@@ -2825,3 +2825,32 @@ Gateway API separates the **control plane** (controller reconciling resources in
 - **Config staleness tests:** Create a new `HTTPRoute` during controller downtime; verify it is *not* served, then resumes after controller restarts.
 - **Certificate expiry simulation:** Use a short-lived test certificate and kill the controller before renewal; measure when the proxy starts serving the expired cert.
 - **Operational implication:** Run controllers with PodDisruptionBudgets, leader-election-based HA, and liveness/readiness probes. Treat controller HA as a tier-1 reliability requirement separate from data-plane scaling.
+
+
+---
+
+## 🗓️ Added 2026-11-28 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-11-28 22:01 -->
+
+### Q: How does Gateway API's `GatewayClass` controller field affect multi-implementation deployments, and what happens when two controllers both claim the same `GatewayClass`?
+
+The `GatewayClass.spec.controllerName` field is a domain-prefixed string that tells the cluster which controller implementation is responsible for reconciling that class. When two controllers (e.g., two independently deployed Envoy Gateway instances) match the same `controllerName` value, both will attempt to reconcile every `Gateway` referencing that class, leading to race conditions, duplicate cloud load balancers, and conflicting status writes. The recommended mitigation is to use distinct `controllerName` values per installation (e.g., `gateway.envoyproxy.io/prod` vs `gateway.envoyproxy.io/staging`) and enforce uniqueness via admission webhooks or OPA policies. In a multi-tenant platform, it is also worth locking `GatewayClass` creation to cluster-admin RBAC so application teams cannot introduce rogue classes. Operationally, monitor `GatewayClass` status conditions (`Accepted: True/False`) and alert when a class is accepted by more than one controller, which surfacing through conflicting `status.controllerName` or duplicate `Gateway` provisioning events in cloud provider logs.
+
+---
+
+### Q: What is the difference between Gateway API `HTTPRoute` `hostname` binding and SNI-based routing on a `TLSRoute`, and when does using the wrong route type cause silent misrouting?
+
+`HTTPRoute` performs hostname matching at the HTTP layer by inspecting the `Host` request header after TLS termination at the Gateway listener; this only works when `protocol: HTTPS` (or `HTTP`) is configured and the Gateway decrypts traffic. `TLSRoute` operates at the TLS layer *before* decryption, routing purely on the SNI value in the TLS ClientHello; it requires `protocol: TLS` with `mode: Passthrough` and delivers encrypted bytes directly to the backend. The silent misrouting scenario occurs when an operator configures `protocol: TLS` with `mode: Passthrough` but creates `HTTPRoute` resources expecting header-based matching—the implementation either ignores the HTTPRoutes entirely or routes all SNI-matched traffic to the wrong backend without emitting an error, because `HTTPRoute` attachment to a passthrough listener is typically rejected or no-op'd depending on the implementation. To avoid this, verify listener protocol/mode against route type compatibility in your CI pipeline using conformance tests and check `HTTPRoute` status for `NotAllowedByListeners` conditions.
+
+---
+
+### Q: A team migrates from a path-based `Ingress` with rewrite annotations to `HTTPRoute` with `URLRewrite` and reports that some downstream clients begin receiving 404s only on requests with encoded characters (e.g., `%2F`) in the path. How do you diagnose and fix this?
+
+The root cause is almost always percent-encoding normalization: most Ingress controller rewrite annotations operate on the *decoded* path, while `HTTPRoute` path matching and `URLRewrite` operate on the raw, encoded URI as received by the proxy. If `%2F` (encoded slash) is passed through, it may match a `PathPrefix` rule at the Ingress layer after decoding but fail `HTTPRoute` `PathPrefix` matching because `%2F` ≠ `/` in raw comparison. First, capture the actual bytes hitting the Gateway using access logs with raw URI logging enabled—compare `x-forwarded-uri` or equivalent against the route's match expression. Second, check whether your Gateway API implementation normalizes paths before matching (Envoy does by default; `merge_slashes` and `path_normalization` options exist in Envoy Gateway's `EnvoyProxy` CRD). Third, if clients legitimately send `%2F` as data (not path separator), you must either configure the implementation to skip normalization for those routes or move the disambiguation logic into the backend. Document the normalization behavior in your migration runbook, as it differs between NGINX (which typically normalizes) and Envoy-based implementations.
+
+---
+
+### Q: How do you implement and test a blue/green deployment cutover at the Gateway layer using `HTTPRoute` weight-based routing without causing downtime or split-brain for stateful sessions?
+
+The standard approach is to start with weights `blue: 100, green: 0`, then incrementally shift (e.g., 90/10, 50/50, 0/100) by patching the `HTTPRoute` `backendRef` weights, allowing one reconcile cycle between steps. For stateful sessions the key risk is mid-session requests switching backends: mitigate by either draining sessions (keeping blue at weight > 0 until session TTL expires) or using sticky-session `BackendLBPolicy`/cookie affinity so existing sessions stay pinned. Testing the cutover safely requires: (1) synthetic canary traffic with distinct tracing headers sent at each weight step to validate green error rates before proceeding; (2) comparison of p99 latency between backends using per-backendRef metrics if the implementation exposes them; (3) a rollback script that sets `green: 0` atomically via a single `kubectl patch`. Automated progressive delivery tools (Argo Rollouts, Flagger) integrate natively with Gateway API via the `HTTPRoutePatch` or weight-manipulation interfaces and add automatic rollback on SLO breach, which is preferable to manual weight management for production deployments.

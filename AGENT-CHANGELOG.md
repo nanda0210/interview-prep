@@ -1363,3 +1363,21 @@ _Committed & pushed: yes_
 - How do you reason about and test the behavior of Gateway API implementations during control plane unavailability (e.g., the Gateway controller pod crashes), and what guarantees does the data plane typically provide?
 
 _Committed & pushed: yes_
+
+## Run · 2026-11-28 22:01:39
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8258 chars)
+- A production EKS cluster running Karpenter suddenly begins provisioning nodes that are significantly over-provisioned — single small pods are landing on large, expensive instance types — causing AWS costs to spike. How do you diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes image supply chain security — ensuring only trusted, scanned, and signed container images are admitted into production clusters at scale?
+- Behavioral — You are a senior EKS architect at a company where three separate business units each insist on owning their own AWS accounts and EKS clusters, but the CISO has mandated centralized visibility into Kubernetes control plane audit logs, runtime security events, and network flows across all clusters. How do you satisfy both organizational autonomy and centralized security observability?
+- A production EKS cluster's AWS VPC CNI is operating in prefix delegation mode, but pods on recently launched nodes intermittently fail with `failed to assign an IP address to container` errors within seconds of node join, before the node has accepted significant pod load. How do you diagnose and resolve this?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (5435 chars)
+- How does Gateway API's `GatewayClass` controller field affect multi-implementation deployments, and what happens when two controllers both claim the same `GatewayClass`?
+- What is the difference between Gateway API `HTTPRoute` `hostname` binding and SNI-based routing on a `TLSRoute`, and when does using the wrong route type cause silent misrouting?
+- A team migrates from a path-based `Ingress` with rewrite annotations to `HTTPRoute` with `URLRewrite` and reports that some downstream clients begin receiving 404s only on requests with encoded characters (e.g., `%2F`) in the path. How do you diagnose and fix this?
+- How do you implement and test a blue/green deployment cutover at the Gateway layer using `HTTPRoute` weight-based routing without causing downtime or split-brain for stateful sessions?
+
+_Committed & pushed: yes_

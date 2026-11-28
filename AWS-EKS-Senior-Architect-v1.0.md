@@ -7285,3 +7285,76 @@ At scale, unmanaged Jobs and CronJobs are a significant source of cluster instab
 - **Network isolation:** Migrate high-parallelism batch workloads to dedicated node groups in separate subnets so a job storm cannot exhaust shared pod networking capacity.
 - **Change governance:** Require PR review and platform team approval for any `parallelism > 10` or `completions > 100` CronJob/Job changes via a GitOps pipeline policy gate.
 - **Broader lesson:** Treat IP address space as a finite cluster resource with the same governance rigor as CPU and memory; include subnet capacity in quarterly platform capacity reviews.
+
+
+---
+
+## 🗓️ Added 2026-11-28 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-11-28 22:01 -->
+
+### Q: A production EKS cluster running Karpenter suddenly begins provisioning nodes that are significantly over-provisioned — single small pods are landing on large, expensive instance types — causing AWS costs to spike. How do you diagnose and resolve this?
+
+**Key diagnostic steps:**
+
+- Inspect Karpenter `NodePool` (or v1alpha5 `Provisioner`) `spec.requirements` — overly broad `instance-category`, `instance-size`, or missing `karpenter.k8s.aws/instance-cpu` / `instance-memory` constraints allow the scheduler to pick arbitrarily large instances.
+- Check whether `consolidationPolicy` and `consolidateAfter` are set; if consolidation is disabled or has a very long TTL, bloated nodes persist indefinitely.
+- Review pod `requests` accuracy — if pods have inflated CPU/memory requests (e.g., requests >> actual usage), Karpenter's bin-packing logic will legitimately select large nodes because it schedules against requests, not actual usage.
+- Examine `topologySpreadConstraints` or `podAntiAffinity` rules; overly strict spread rules can force Karpenter to open one node per pod, each sized to the pod's requests.
+
+**Resolution:**
+
+- Tighten `NodePool` requirements with explicit `instance-size` allow-lists (e.g., `[small, medium, large]`) matched to your workload profiles, and use multiple NodePools for different workload tiers.
+- Enable `consolidation: { enabled: true }` with a short `consolidateAfter` window (e.g., 30s) so Karpenter actively right-sizes the fleet.
+- Use VPA in recommendation mode to right-size pod requests, eliminating the root cause of over-provisioned node selection.
+- Add `karpenter.sh/do-not-disrupt` selectively only where truly needed to avoid blocking consolidation across the cluster.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes image supply chain security — ensuring only trusted, scanned, and signed container images are admitted into production clusters at scale?
+
+**Core pillars of an image supply chain security strategy:**
+
+- **Image signing and verification** — Adopt Sigstore/Cosign to sign images at CI pipeline completion. Deploy a policy engine (OPA Gatekeeper with a custom `ConstraintTemplate` or Kyverno `VerifyImages` policy) on every EKS cluster as an admission webhook that rejects pods referencing unsigned or unverified images.
+- **Vulnerability scanning gates** — Integrate Amazon ECR's native image scanning (enhanced scanning via Amazon Inspector) or Trivy into the CI/CD pipeline; block image promotion to the production ECR repository if critical/high CVEs exceed a defined threshold. Use ECR repository policies to prevent direct pushes that bypass CI.
+- **Immutable image references** — Enforce digest-pinned image references (`image: repo@sha256:…`) via admission policy, prohibiting mutable tags like `latest` or branch names in production namespaces.
+- **Registry allow-listing** — Kyverno or Gatekeeper policies restrict pod specs to approved registries (your private ECR, approved mirrors), blocking Docker Hub or arbitrary public registries.
+- **SBOM generation and storage** — Generate a Software Bill of Materials (Syft/Trivy) at build time, attach it to the image in ECR, and periodically re-scan stored SBOMs with Amazon Inspector for newly disclosed CVEs affecting already-deployed images.
+- **Runtime enforcement** — Complement admission-time controls with Falco or Amazon GuardDuty EKS Runtime Monitoring to detect execution of unexpected binaries inside containers, catching threats that pre-admission scanning misses.
+- **GitOps promotion gates** — In ArgoCD or Flux, enforce that only images present in a signed, audited image policy manifest can be synced to production; image update automation writes digest-pinned references and raises a PR, maintaining a full audit trail.
+
+---
+
+### Q: Behavioral — You are a senior EKS architect at a company where three separate business units each insist on owning their own AWS accounts and EKS clusters, but the CISO has mandated centralized visibility into Kubernetes control plane audit logs, runtime security events, and network flows across all clusters. How do you satisfy both organizational autonomy and centralized security observability?
+
+**Situation framing:** This is a classic federated ownership vs. centralized governance tension. The solution must not require BUs to cede cluster ownership while still giving the security team a single pane of glass.
+
+**Architectural approach:**
+
+- Deploy a **hub-and-spoke log aggregation model**: each BU account ships EKS control plane audit logs (enabled via EKS logging to CloudWatch Logs) to a centralized Security account using CloudWatch cross-account log subscriptions or Kinesis Data Firehose delivery to a central S3 security lake (governed by AWS Lake Formation).
+- Enable **Amazon GuardDuty EKS Protection** in every account via AWS Organizations delegated administrator, centralizing findings into the security account's GuardDuty master without requiring BU teams to change cluster configs.
+- For VPC Flow Logs covering pod-level traffic, enable flow logs on each VPC and stream to the central S3 lake; use Amazon Athena or a SIEM (Splunk, Datadog) for cross-account querying.
+- For runtime security (syscall-level), deploy Falco as a DaemonSet in each cluster (managed via a shared Helm chart in a central GitOps repo BUs pull from), with Falco alerts routed to Amazon EventBridge, which forwards to the central security account via cross-account event bus rules.
+- Establish **AWS Organizations SCPs** to prevent BU accounts from disabling CloudTrail, GuardDuty, or EKS control plane logging — enforcing the baseline without requiring BUs to actively maintain it.
+- Publish a "security add-on" Terraform module that BUs consume as part of their cluster bootstrap; this creates a consistent, auditable configuration, and the security team owns the module versioning.
+
+**Outcome:** BUs retain full cluster ownership and operational autonomy; the CISO gets centralized, tamper-resistant visibility — the two goals are complementary, not conflicting, once the data plane is federated but the observability plane is centralized.
+
+---
+
+### Q: A production EKS cluster's AWS VPC CNI is operating in prefix delegation mode, but pods on recently launched nodes intermittently fail with `failed to assign an IP address to container` errors within seconds of node join, before the node has accepted significant pod load. How do you diagnose and resolve this?
+
+**Understanding the failure mode:** In prefix delegation mode, the VPC CNI (`ipamd`) pre-warms `/28` IPv4 prefixes on ENIs at node startup. The error appearing immediately suggests the warm-pool is not ready by the time the scheduler places pods.
+
+**Diagnostic steps:**
+
+- SSH to or exec into the `aws-node` DaemonSet pod on the affected node; run `aws-cni-support.sh` and inspect `ipamd` logs for `InsufficientCidrBlocks`, prefix attachment failures, or EC2 API throttling errors during node bootstrap.
+- Check whether the VPC subnets have available `/28`-aligned CIDR space — prefix delegation requires the subnet to have contiguous free `/28` blocks; fragmented subnets with many small allocations may have no available prefixes even if individual IPs appear free.
+- Inspect VPC CNI environment variables: `WARM_PREFIX_TARGET`, `MINIMUM_IP_TARGET`, and `WARM_IP_TARGET` — misconfigured low values cause `ipamd` to request prefixes lazily rather than pre-warming enough capacity before pods are scheduled.
+- Verify that the node's IAM role has `ec2:AssignIpv6Addresses`, `ec2:AssignPrivateIpAddresses`, and `ec2:CreateNetworkInterfacePermission` — missing permissions silently block prefix attachment.
+- Check EC2 `AssignPrivateIpAddresses` API CloudTrail events for `RequestLimitExceeded` throttling during cluster scale-out bursts.
+
+**Resolution:**
+
+- Set `WARM_PREFIX_TARGET=1` and `MINIMUM_IP_TARGET` to a value covering expected burst pod density per node, so `ipamd` pre-allocates prefixes before pods arrive.
+- If subnets are fragmented, create new dedicated subnets sized at `/24` or larger with no existing allocations, and update the Karpenter NodePool or
