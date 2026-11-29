@@ -2854,3 +2854,57 @@ The root cause is almost always percent-encoding normalization: most Ingress con
 ### Q: How do you implement and test a blue/green deployment cutover at the Gateway layer using `HTTPRoute` weight-based routing without causing downtime or split-brain for stateful sessions?
 
 The standard approach is to start with weights `blue: 100, green: 0`, then incrementally shift (e.g., 90/10, 50/50, 0/100) by patching the `HTTPRoute` `backendRef` weights, allowing one reconcile cycle between steps. For stateful sessions the key risk is mid-session requests switching backends: mitigate by either draining sessions (keeping blue at weight > 0 until session TTL expires) or using sticky-session `BackendLBPolicy`/cookie affinity so existing sessions stay pinned. Testing the cutover safely requires: (1) synthetic canary traffic with distinct tracing headers sent at each weight step to validate green error rates before proceeding; (2) comparison of p99 latency between backends using per-backendRef metrics if the implementation exposes them; (3) a rollback script that sets `green: 0` atomically via a single `kubectl patch`. Automated progressive delivery tools (Argo Rollouts, Flagger) integrate natively with Gateway API via the `HTTPRoutePatch` or weight-manipulation interfaces and add automatic rollback on SLO breach, which is preferable to manual weight management for production deployments.
+
+
+---
+
+## 🗓️ Added 2026-11-29 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-11-29 22:01 -->
+
+### Q: How does Gateway API's `ReferenceGrant` resource work, and what are the security implications of misconfiguring it in a multi-tenant cluster?
+
+`ReferenceGrant` allows resources in one namespace (e.g., an `HTTPRoute` in `team-a`) to reference resources in another namespace (e.g., a `Service` in `team-b`) by explicitly granting cross-namespace trust. Without a matching `ReferenceGrant`, Gateway API implementations must reject the cross-namespace reference and mark the route's `ResolvedRefs` condition as `False` with reason `RefNotPermitted`. Key security implications:
+
+- **Over-permissive grants**: A `ReferenceGrant` with a wildcard `from` namespace or no `to.name` restriction allows any route in the cluster to target that backend, breaking namespace isolation.
+- **Ownership confusion**: In practice, the grant must be created by the *target* namespace owner, not the route author — teams sometimes create grants in the wrong namespace, which silently does nothing.
+- **Audit surface**: Since grants are namespace-scoped, RBAC on `ReferenceGrant` creation should be restricted to namespace admins or a platform team; otherwise a tenant can self-authorize cross-namespace access.
+- **Gateway-level grants**: The same mechanism governs `Gateway` listeners referencing `Secret` resources for TLS in another namespace — a misconfigured or missing grant causes certificate loading failures that surface as listener `ResolvedRefs: False`.
+
+Always enforce a policy (OPA/Kyverno) that requires `ReferenceGrant` creation to be reviewed and that grants name specific resources rather than using broad wildcard selectors.
+
+---
+
+### Q: A team configures an `HTTPRoute` with both a `RequestRedirect` to HTTPS and a path-prefix rewrite, but clients report redirect loops. How do you systematically diagnose this?
+
+Redirect loops occur when the redirect target matches the same route rule that issued the redirect, causing infinite cycling. Systematic diagnosis:
+
+1. **Verify listener binding**: Confirm the `HTTPRoute` `parentRef` targets only the HTTP (port 80) listener; if it also binds to the HTTPS (port 443) listener, the redirect rule fires again on the secure connection.
+2. **Check filter order and combination**: `RequestRedirect` and `URLRewrite` are mutually exclusive on the same rule — using both is invalid per the spec; some implementations silently apply one and ignore the other, leading to unexpected behavior.
+3. **Inspect the redirect scheme/host**: If `scheme: https` is set but `hostname` is omitted, the implementation uses the original `Host` header. If that hostname resolves back to the same HTTP listener (e.g., via split-horizon DNS), the loop closes.
+4. **Test with curl -L -v**: Follow redirects verbosely to see the exact Location header chain and identify where the loop closes.
+5. **Separate rules onto separate routes**: Put the HTTP→HTTPS redirect on a dedicated `HTTPRoute` bound only to the port-80 listener, and application rules on a separate `HTTPRoute` bound only to port 443. This eliminates accidental cross-listener rule firing.
+
+---
+
+### Q: What is the difference between Gateway API's `Shared` and `Exclusive` gateway listener attachment models, and how does listener isolation affect multi-tenant security?
+
+In Gateway API, a `Gateway` can expose multiple listeners, and an `HTTPRoute` selects which listeners to attach to via `parentRef.sectionName`. The attachment model has two conceptual modes:
+
+- **Shared listeners**: Multiple `HTTPRoute` resources from different namespaces all attach to the same listener (e.g., `listener: https-443`). The Gateway merges hostname/path rules from all routes; isolation is enforced only by hostname uniqueness — a misconfigured or conflicting route from one tenant can affect another tenant's traffic via conflict resolution rules.
+- **Exclusive listeners**: A listener is dedicated to a single namespace or team, often enforced via `allowedRoutes.namespaces.from: Same` or a label selector. Routes from other namespaces are rejected, providing hard isolation at the control plane level.
+
+Security implications: shared listeners require that tenants cannot claim hostnames owned by others — platform teams should enforce `HTTPRoute` hostname uniqueness via admission webhooks or policy engines. Exclusive listeners are safer for regulated workloads but increase Gateway resource sprawl. The `allowedRoutes` field on each listener is the primary enforcement point; the default (`from: Same`) is the most restrictive and should be explicitly relaxed only with justification. Audit `Gateway` resources regularly to ensure `allowedRoutes` has not been broadened to `from: All` without review.
+
+---
+
+### Q: How do you reason about and mitigate the "thundering herd" problem when a Gateway restarts or reloads configuration after a large-scale HTTPRoute update?
+
+When a Gateway data-plane process restarts or reloads (e.g., after a certificate rotation, software upgrade, or bulk `HTTPRoute` change), all existing connections are dropped simultaneously, and backends may receive a surge of reconnection attempts:
+
+- **Connection draining**: Confirm the implementation supports graceful shutdown with a configurable drain timeout (Envoy's `drain_time_s`, NGINX's `worker_shutdown_timeout`). During drain, existing connections finish while new connections go to the new worker, avoiding hard cutoffs.
+- **Rolling restart strategy**: Deploy the Gateway as a `Deployment` with `maxUnavailable: 0` and `maxSurge: 1` so new pods come up and pass readiness checks before old pods are terminated; this avoids a full connection reset.
+- **Rate-limit reconnects at the client**: For services with many persistent connections (WebSocket, gRPC streaming), implement exponential backoff with jitter in clients to spread reconnection load.
+- **Incremental config propagation**: Some implementations (Envoy xDS) support incremental updates without full reload; prefer implementations that support hot restarts or delta xDS to avoid process-level restarts for route changes.
+- **Stagger bulk updates**: When migrating hundreds of `HTTPRoute` resources, apply changes in batches with a reconciliation pause between batches rather than applying all at once, reducing the chance of a large config diff triggering a disruptive reload.
+- **Monitor**: Track `upstream_cx_connect_fail` (Envoy) or equivalent metrics during deployments and set alerts on connection error rate spikes to catch thundering-herd events before they cause sustained outages.

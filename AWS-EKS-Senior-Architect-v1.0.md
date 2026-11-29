@@ -7358,3 +7358,92 @@ At scale, unmanaged Jobs and CronJobs are a significant source of cluster instab
 
 - Set `WARM_PREFIX_TARGET=1` and `MINIMUM_IP_TARGET` to a value covering expected burst pod density per node, so `ipamd` pre-allocates prefixes before pods arrive.
 - If subnets are fragmented, create new dedicated subnets sized at `/24` or larger with no existing allocations, and update the Karpenter NodePool or
+
+
+---
+
+## 🗓️ Added 2026-11-29 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-11-29 22:01 -->
+
+### Q: A production EKS cluster's etcd is showing high latency alerts via the control plane metrics exposed through CloudWatch, and API server requests are beginning to queue — how do you diagnose and remediate this?
+
+**Model Answer:**
+
+EKS manages etcd as a fully managed component, so direct etcd access is unavailable, but the control plane metrics endpoint (enabled via CloudWatch) exposes `etcd_request_duration_seconds`, `etcd_db_total_size_in_bytes`, and `apiserver_request_duration_seconds` which are your first diagnostic signals. High etcd latency almost always traces to one of three root causes: excessive object churn (too many Events, too many short-lived objects), database size bloat, or API server request storms amplifying write contention.
+
+**Diagnosis steps:**
+- Query `kubectl get --raw /metrics | grep etcd_object_counts` or use CloudWatch Metrics Insights to identify which resource types dominate object count — Events are frequently the culprit
+- Inspect API server audit logs in CloudWatch Logs for high-frequency LIST/WATCH calls against large resources; a misbehaving controller or kubectl debug loop is a common cause
+- Check `etcd_db_total_size_in_bytes` trend — sustained growth without compaction relief signals object accumulation
+- Use `kubectl get events --all-namespaces --sort-by='.lastTimestamp'` to identify runaway event producers
+
+**Remediation:**
+- Deploy a TTL controller or configure `--event-ttl` equivalents via admission; for EKS, install `kube-event-ttl` or use a `CronJob` to prune old events
+- Tune controllers producing excessive object churn — reduce reconcile frequency, add predicate filters to watch only relevant resources
+- Implement API Priority and Fairness (APF) `FlowSchema` and `PriorityLevelConfiguration` objects to throttle low-priority LIST storms before they saturate etcd write paths
+- For persistent bloat, engage AWS Support to request a manual compaction/defrag cycle; proactively keep object counts well below the ~8 GB recommended etcd DB ceiling by enforcing namespace-level resource quotas
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes StatefulSet operational safety — ensuring storage continuity, ordered scaling, and zero data-loss upgrades at scale?
+
+**Model Answer:**
+
+StatefulSets introduce operational complexity that Deployments do not: PVC lifecycle is decoupled from pod lifecycle, ordered rollout semantics can stall upgrades, and storage class misconfiguration can cause silent data loss. A mature strategy addresses each layer:
+
+**Storage continuity:**
+- Use `volumeClaimTemplates` with a `StorageClass` that sets `reclaimPolicy: Retain`; never use `Delete` for stateful production workloads
+- Enforce this via OPA Gatekeeper or Kyverno policy that rejects StatefulSets referencing StorageClasses with `reclaimPolicy: Delete` unless explicitly annotated as ephemeral
+- For EBS-backed StatefulSets, enforce `volumeBindingMode: WaitForFirstConsumer` to ensure volumes are provisioned in the same AZ as the scheduled pod, preventing cross-AZ mount failures with Karpenter's multi-AZ node provisioning
+
+**Ordered scaling safety:**
+- Use `podManagementPolicy: OrderedReady` (default) for databases and coordination-sensitive workloads; `Parallel` only for stateless-like StatefulSets where ordering is irrelevant
+- Set `maxUnavailable: 1` in `updateStrategy.rollingUpdate` and validate that readiness probes reflect actual application readiness (not just process start), so the rollout controller waits for true quorum before proceeding
+
+**Zero data-loss upgrades:**
+- Implement pre-upgrade hooks (Helm `pre-upgrade` hooks or Argo Rollouts analysis steps) that run consistency checks — e.g., verify Kafka ISR count or Cassandra nodetool status — before allowing the rollout to proceed
+- Configure PodDisruptionBudgets with `maxUnavailable: 0` for single-replica StatefulSets and `maxUnavailable: 1` for ≥3 replica quorum systems; pair with `minAvailable` calculated from quorum requirements
+- Backup PVCs via Velero with Restic or AWS Backup for EBS snapshots before any StatefulSet version upgrade in production
+
+**Governance at scale:**
+- Tag all StatefulSet-associated PVCs with cost/team labels enforced by admission webhooks; alert on orphaned PVCs (PVCs with no bound pod for >24h) using a Prometheus query on `kube_persistentvolumeclaim_status_phase`
+
+---
+
+### Q: Behavioral — Your organization is adopting EKS at scale and a VP asks you to establish an internal "EKS platform maturity model" that engineering teams can self-assess against and use as a roadmap. How do you approach designing and driving adoption of this model?
+
+**Model Answer:**
+
+I would structure the maturity model around five domains — Security, Reliability, Cost, Operational Excellence, and Developer Experience — mirroring the AWS Well-Architected Framework but grounded in EKS-specific controls. Each domain gets four maturity levels (Initial, Defined, Managed, Optimized) with concrete, binary checkpoints rather than subjective scoring, so teams can self-assess honestly.
+
+**Design approach:**
+- Convene a working group with representatives from platform engineering, security, finance, and two or three application teams at different maturity stages; their input ensures the model reflects real-world pain rather than theoretical ideals
+- Anchor each checkpoint to an observable artifact: a Gatekeeper policy file, a Karpenter NodePool YAML, a Grafana dashboard URL, a runbook link — not "we have monitoring" but "this dashboard ID exists and is reviewed weekly"
+- Publish the model as a versioned internal doc (Confluence or a Git repo) so teams can track progress over releases
+
+**Driving adoption:**
+- Make Level 1 (Initial→Defined) a prerequisite for production launch sign-off, enforced via the platform team's cluster onboarding checklist
+- Create a quarterly "EKS Maturity Review" where teams self-assess, platform engineers spot-check, and results are shared (anonymized if needed) with engineering leadership to create positive peer pressure without blame
+- Tie Level 3+ (Managed) achievement to concrete incentives: priority access to new platform features, reduced platform team on-call burden for that cluster, or public recognition in engineering all-hands
+
+**Lessons from experience:**
+- Avoid making the model too granular at launch — 10 clear checkpoints per domain beats 50 ambiguous ones; teams disengage from complexity
+- Revisit and version the model every 6 months as EKS capabilities evolve (e.g., Pod Identity replacing IRSA changes the security domain checkpoints)
+
+---
+
+### Q: A production EKS cluster running the AWS Load Balancer Controller suddenly shows that newly created Ingress resources are not provisioning ALBs — existing ALBs continue to function, but no new ones are created. How do you systematically diagnose and resolve this?
+
+**Model Answer:**
+
+The fact that existing ALBs are healthy but new provisioning is broken immediately narrows the fault domain to the controller's reconciliation loop, IAM permissions, or AWS service limits — not the data plane.
+
+**Immediate triage:**
+- Check AWS Load Balancer Controller pod logs: `kubectl logs -n kube-system -l app.kubernetes.io/name=aws-load-balancer-controller --tail=200`; look for `Reconciler error`, `AccessDenied`, `ValidationError`, or `LimitExceeded` messages
+- Verify controller pod is running and not in a crashloop — a recent Helm upgrade or ConfigMap change may have introduced a bad flag
+- Confirm the Ingress class annotation (`kubernetes.io/ingress.class: alb` or `spec.ingressClassName: alb`) is correct on the new resources; a class mismatch means the controller silently ignores the Ingress
+
+**IAM and permissions:**
+- The controller uses IRSA; run `aws sts get-caller-identity` from within the controller pod or check the IRSA role's trust policy hasn't drifted — a re-creation of the service account breaks the OIDC annotation
+- Validate the IAM policy attached to the IRSA role still contains all required actions (e.g., `elasticloadbalancing:CreateLoadBalancer`, `ec2:

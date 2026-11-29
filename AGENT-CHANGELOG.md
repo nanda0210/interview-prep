@@ -1381,3 +1381,21 @@ _Committed & pushed: yes_
 - How do you implement and test a blue/green deployment cutover at the Gateway layer using `HTTPRoute` weight-based routing without causing downtime or split-brain for stateful sessions?
 
 _Committed & pushed: yes_
+
+## Run · 2026-11-29 22:01:47
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8192 chars)
+- A production EKS cluster's etcd is showing high latency alerts via the control plane metrics exposed through CloudWatch, and API server requests are beginning to queue — how do you diagnose and remediate this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes StatefulSet operational safety — ensuring storage continuity, ordered scaling, and zero data-loss upgrades at scale?
+- Behavioral — Your organization is adopting EKS at scale and a VP asks you to establish an internal "EKS platform maturity model" that engineering teams can self-assess against and use as a roadmap. How do you approach designing and driving adoption of this model?
+- A production EKS cluster running the AWS Load Balancer Controller suddenly shows that newly created Ingress resources are not provisioning ALBs — existing ALBs continue to function, but no new ones are created. How do you systematically diagnose and resolve this?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (6605 chars)
+- How does Gateway API's `ReferenceGrant` resource work, and what are the security implications of misconfiguring it in a multi-tenant cluster?
+- A team configures an `HTTPRoute` with both a `RequestRedirect` to HTTPS and a path-prefix rewrite, but clients report redirect loops. How do you systematically diagnose this?
+- What is the difference between Gateway API's `Shared` and `Exclusive` gateway listener attachment models, and how does listener isolation affect multi-tenant security?
+- How do you reason about and mitigate the "thundering herd" problem when a Gateway restarts or reloads configuration after a large-scale HTTPRoute update?
+
+_Committed & pushed: yes_
