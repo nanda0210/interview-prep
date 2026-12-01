@@ -2908,3 +2908,72 @@ When a Gateway data-plane process restarts or reloads (e.g., after a certificate
 - **Incremental config propagation**: Some implementations (Envoy xDS) support incremental updates without full reload; prefer implementations that support hot restarts or delta xDS to avoid process-level restarts for route changes.
 - **Stagger bulk updates**: When migrating hundreds of `HTTPRoute` resources, apply changes in batches with a reconciliation pause between batches rather than applying all at once, reducing the chance of a large config diff triggering a disruptive reload.
 - **Monitor**: Track `upstream_cx_connect_fail` (Envoy) or equivalent metrics during deployments and set alerts on connection error rate spikes to catch thundering-herd events before they cause sustained outages.
+
+
+---
+
+## 🗓️ Added 2026-12-01 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-01 05:30 -->
+
+### Q: How do you design and enforce multi-tenancy isolation on a shared Gateway, and what are the failure modes when isolation breaks down?
+
+**Model Answer:**
+
+Multi-tenancy on a shared `Gateway` relies on several layered controls:
+
+- **Listener-level hostname restriction**: Each listener specifies `hostname` patterns; `HTTPRoute` resources can only bind to listeners whose hostname the route's `hostnames` field satisfies, preventing cross-tenant hostname squatting.
+- **`ReferenceGrant` for cross-namespace backend access**: Without an explicit grant, a route cannot reference services in other namespaces, limiting blast radius.
+- **`allowedRoutes` on the listener**: The `namespaces` selector (e.g., `selector` with label constraints) restricts which namespaces can attach routes to a given listener, enforced by the controller—not just RBAC.
+- **RBAC on Gateway vs. HTTPRoute**: Platform teams own `Gateway` and `GatewayClass`; application teams own `HTTPRoute`. Kubernetes RBAC enforces this split, but it must be audited regularly.
+
+**Failure modes to watch for:**
+- A misconfigured `namespaces: {from: All}` on a listener silently allows any tenant to attach routes, potentially hijacking traffic via higher-priority match rules.
+- Wildcard hostname listeners allow any `HTTPRoute` with a matching or more-specific hostname to bind, so tenants can intercept traffic intended for other teams if hostname ownership isn't validated externally (e.g., via admission webhooks).
+- `PolicyAttachment` resources (e.g., auth policies) scoped to a Gateway may not automatically apply to all routes if the implementation's inheritance model is opt-in, leaving some tenant routes unprotected.
+- Regularly audit `kubectl get httproutes -A` and cross-check `parentRef` bindings against expected listener ownership.
+
+---
+
+### Q: A downstream client reports that large file uploads (multipart, >100 MB) through an HTTPRoute intermittently fail with 413 or time out. How do you diagnose and resolve this?
+
+**Model Answer:**
+
+This is a classic body-size and timeout interaction problem at the proxy layer:
+
+1. **Identify where the 413 originates**: Check whether it comes from the Gateway proxy (e.g., NGINX's `client_max_body_size`, Envoy's `max_request_bytes`) or from the application. Gateway-generated 413s appear in access logs with upstream connect time near zero.
+2. **Check implementation-specific size limits**: Many Gateway API implementations do not expose a standard field for request body limits; they require vendor annotations or `ExtensionRef` policies (e.g., Envoy Gateway's `ClientTrafficPolicy` with `http.requestHeadersWithUnderscores` or body limit fields). Identify the correct extension for your implementation.
+3. **Timeout chain**: Large uploads consume time against multiple independent timeouts—client idle timeout, backend request timeout (`HTTPRoute` `timeouts.request`), and any upstream connect timeout. Set `timeouts.request` to a value that accommodates the expected upload duration, and ensure backend readiness probes don't interfere.
+4. **Buffering behavior**: Some implementations buffer the entire request body before forwarding (adds memory pressure and latency); others stream. For large uploads, prefer streaming mode if configurable, to avoid OOM on the proxy pod.
+5. **Verify with controlled tests**: Use `curl --limit-rate` to simulate slow uploads and confirm which timeout fires first; use `ab` or `hey` with large payloads to confirm size-limit behavior.
+6. **Document the gap**: This is an area where `HTTPRoute` has no standard field—you must accept implementation lock-in for body-size configuration or abstract it behind a `PolicyAttachment` CRD.
+
+---
+
+### Q: How does Gateway API's `HTTPRoute` interact with gRPC traffic, and what is the relationship between `HTTPRoute` and the newer `GRPCRoute` resource?
+
+**Model Answer:**
+
+- **gRPC over `HTTPRoute`**: gRPC uses HTTP/2 as its transport, so early Gateway API deployments routed gRPC by matching on the `:path` header (which encodes the service and method as `/package.Service/Method`) using `PathPrefix` or `Exact` matches on an `HTTPRoute` attached to an `HTTP` or `HTTPS` listener. This works but is semantically awkward and misses gRPC-specific concerns.
+- **`GRPCRoute` (GA in v1.1)**: Introduced as a first-class resource that understands gRPC semantics. It allows matching on `service` and `method` fields directly, which is cleaner and enables implementations to apply gRPC-aware features (e.g., trailer-based status codes, gRPC health protocol integration, grpc-web transcoding).
+- **Listener protocol**: `GRPCRoute` attaches to listeners with `protocol: HTTP` or `protocol: HTTPS` (not a new protocol type); the distinction is in how the proxy handles HTTP/2 framing and trailers.
+- **Trade-off**: `GRPCRoute` requires implementation support (check `SupportedFeatures` in `GatewayClass` status). If your implementation supports it, prefer `GRPCRoute` for gRPC services because conflict resolution, precedence, and status conditions are defined in terms of gRPC-native match fields. Mixing `HTTPRoute` and `GRPCRoute` on the same listener is allowed; implementations must handle precedence between them.
+- **Migration path**: Teams currently using `HTTPRoute` for gRPC should plan migration to `GRPCRoute` as implementations mature, since `HTTPRoute` path-based gRPC routing lacks observability hooks (e.g., per-method metrics) that `GRPCRoute`-aware implementations can provide.
+
+---
+
+### Q: Describe how you would conduct a blameless post-mortem and implement follow-up controls after a Gateway misconfiguration caused a production outage affecting multiple tenants on a shared Gateway.
+
+**Model Answer:**
+
+**Post-mortem process:**
+- **Timeline reconstruction**: Pull Gateway controller logs, audit logs (`kubectl` API server audit trail), and ingress access logs to establish exactly when the misconfiguration was applied, when traffic impact began, and when it was detected vs. resolved. Correlate with deployment pipeline events.
+- **Five whys on detection gap**: If the misconfiguration propagated silently (e.g., `Accepted: True` but wrong routing behavior), investigate why synthetic monitoring or smoke tests didn't catch it before user impact—this is often the deeper failure.
+- **Blast radius analysis**: Enumerate which `HTTPRoute` resources were affected by identifying all routes attached to the misconfigured listener or Gateway, and cross-reference with error rate spikes per service in your APM tool.
+
+**Follow-up controls:**
+- **Admission webhooks / policy-as-code**: Deploy OPA/Gatekeeper or Kyverno policies that validate `Gateway` and `HTTPRoute` changes against a defined schema (e.g., block `namespaces: {from: All}` on shared Gateways, require `hostnames` to be set on all routes).
+- **Change management gate**: Require `Gateway`-level changes (listener modifications, `GatewayClass` updates) to go through a separate approval pipeline from `HTTPRoute` changes, since the former have cross-tenant impact.
+- **Canary validation stage**: After applying a `Gateway` config change in staging, run a synthetic request suite against all known hostnames before promoting to production.
+- **Status-condition alerting**: Alert not just on error rates but on `HTTPRoute` condition changes (`Accepted` flipping to `False`, `ResolvedRefs` degraded) so control-plane-level misconfigurations are caught within minutes.
+- **Document and share**: Write the post-mortem with the contributing teams; share the admission policies as reusable artifacts so other platform teams benefit—this is the "blameless" part made concrete.

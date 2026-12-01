@@ -7447,3 +7447,62 @@ The fact that existing ALBs are healthy but new provisioning is broken immediate
 **IAM and permissions:**
 - The controller uses IRSA; run `aws sts get-caller-identity` from within the controller pod or check the IRSA role's trust policy hasn't drifted — a re-creation of the service account breaks the OIDC annotation
 - Validate the IAM policy attached to the IRSA role still contains all required actions (e.g., `elasticloadbalancing:CreateLoadBalancer`, `ec2:
+
+
+---
+
+## 🗓️ Added 2026-12-01 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-01 05:29 -->
+
+### Q: A production EKS cluster's Kubernetes scheduler is leaving pods in `Pending` state for several minutes even though `kubectl get nodes` shows ample allocatable CPU and memory. How do you systematically diagnose and resolve this?
+
+**Key diagnostic steps and resolution:**
+
+- **Start with `kubectl describe pod <pending-pod>`** — the Events section will surface the exact scheduler rejection reason: unmet node affinity/taints, insufficient resource fragments, PVC binding failures, or topology spread constraint violations.
+- **Check for resource fragmentation**: nodes may show aggregate free capacity but no single node has enough contiguous allocatable resources for the pod's request; solution is to right-size requests or allow Karpenter/CA to provision a node with the right shape.
+- **Verify PVC/StorageClass binding**: if the pod mounts an EBS-backed PVC, the PVC must be in the same AZ as the scheduled node; a `WaitForFirstConsumer` volume binding mode is required, and a missing or mis-labeled StorageClass can stall binding indefinitely.
+- **Inspect topology spread constraints and PDB interactions**: overly strict `maxSkew` values combined with uneven node distribution across AZs can make all nodes ineligible; relax constraints or add nodes in under-represented zones.
+- **Check scheduler throughput**: under very high pod creation rates, the kube-scheduler queue can back up; review `scheduler_pending_pods` and `scheduling_attempt_duration_seconds` metrics in CloudWatch or Prometheus; EKS's managed control plane auto-scales schedulers, but API server throttling can indirectly slow scheduling.
+- **Examine IRSA / admission webhook latency**: a slow MutatingWebhook (e.g., Secrets Store CSI, service mesh injector) blocks the pod from being admitted before scheduling even begins; check webhook timeout settings and add `failurePolicy: Ignore` for non-critical webhooks.
+- **Resolution pattern**: fix the root constraint (node shape, AZ spread, PVC AZ, taint), and add a Karpenter `NodePool` or Cluster Autoscaler node group that explicitly covers the missing capacity shape to prevent recurrence.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes NetworkPolicy at the egress layer — ensuring pods cannot exfiltrate data to unexpected external endpoints — while maintaining developer velocity?
+
+**Design pillars:**
+
+- **Choose a CNI that enforces egress NetworkPolicy**: AWS VPC CNI alone does not enforce NetworkPolicy; pair it with a policy enforcement engine — Calico (eBPF or iptables), Cilium, or AWS's own Network Policy Controller (GA in EKS 1.29+) which enforces v1 NetworkPolicy natively using eBPF.
+- **Default-deny egress at the namespace level**: deploy a baseline `NetworkPolicy` in every namespace that denies all egress, then layer explicit allow policies for DNS (UDP/TCP 53 to CoreDNS), required internal services, and approved external CIDRs/ports via GitOps.
+- **Use FQDN-based egress policies for external endpoints** (Cilium `CiliumNetworkPolicy` with `toFQDNs`, or Calico's DNS policy): this avoids maintaining brittle IP CIDR lists as AWS service endpoints rotate.
+- **Integrate with AWS Network Firewall or a transparent HTTP proxy (e.g., Squid behind a VPC endpoint)** for Layer-7 egress inspection; NetworkPolicy operates at L3/L4 only — TLS SNI or FQDN filtering at L7 requires a dedicated egress gateway.
+- **Enforce policy correctness via admission**: use OPA/Gatekeeper or Kyverno to require that every new Deployment's namespace already has an egress NetworkPolicy; block namespaces with `allow-all-egress` policies in production via policy-as-code in CI.
+- **Maintain developer velocity** by providing a self-service Backstage/Internal Developer Portal workflow where teams request egress allow-list additions via PR, which are reviewed and merged by the platform team, triggering ArgoCD to apply updated NetworkPolicies — avoiding manual ticket queues.
+- **Observe before enforcing**: use Cilium's `hubble observe` or the AWS Network Policy Controller's flow logs to generate a baseline of actual egress flows in a new namespace before switching from `Audit` to `Enforce` mode, preventing unexpected breakage.
+
+---
+
+### Q: Behavioral — Your organization is running a large EKS fleet and a post-incident review reveals that three separate major outages in the past six months were all caused by misconfigured Kubernetes resource requests and limits. How do you lead the initiative to permanently eliminate this class of failure?
+
+**Strong answer structure (situation → insight → action → outcome):**
+
+- **Acknowledge systemic root cause**: individual misconfiguration is a process and tooling failure, not a people failure; the goal is to make correct configuration the path of least resistance.
+- **Instrument the current state first**: deploy Goldilocks (VPA in recommendation mode) across all namespaces to generate data-driven request/limit recommendations per workload; publish a dashboard so teams can self-identify misconfigurations before they cause incidents.
+- **Enforce guardrails via admission control**: implement Kyverno or OPA/Gatekeeper policies that (a) require all containers to have CPU and memory requests set, (b) enforce a maximum limit:request ratio (e.g., memory limit ≤ 2× request) to prevent noisy-neighbor OOM evictions, and (c) block `cpu limit: 0` (unlimited CPU) in production namespaces.
+- **Apply LimitRange defaults as a safety net**: configure namespace-level LimitRanges with sane defaults so that pods without explicit requests still get reasonable values, preventing unbounded resource consumption.
+- **Integrate into the developer workflow**: add a `helm lint` + Datree/Conftest policy check to every CI pipeline that fails the build if resource fields are absent or violate policy; this catches misconfigs at PR time, not at deploy time.
+- **Run quarterly "resource hygiene" reviews**: use the Goldilocks dashboard and `kubectl-resource-capacity` to identify chronically over- or under-provisioned workloads; track the fleet-wide ratio of requested vs. actual utilization as a KPI reported to engineering leadership.
+- **Outcome framing**: the combination of enforce-at-admission + recommend-via-VPA + measure-continuously creates a closed-loop system; the goal is zero recurrence of this outage class within two quarters, validated by the incident retrospective cadence.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing cluster-level and workload-level Kubernetes secret hygiene — ensuring Kubernetes Secrets are never stored in plaintext in etcd, never committed to Git, and are rotated automatically — across a fleet of clusters?
+
+**Design pillars:**
+
+- **Encrypt Secrets at rest in etcd with a KMS envelope key**: enable EKS envelope encryption using a customer-managed AWS KMS key at cluster creation (or enable it post-creation via `aws eks associate-encryption-config`); this ensures that even raw etcd backups are useless without KMS access, and KMS key policies provide an additional IAM-level access boundary.
+- **Eliminate Kubernetes Secrets for sensitive data where possible**: prefer AWS Secrets Manager or SSM Parameter Store as the authoritative secret store; mount secrets into pods via the Secrets Store CSI Driver with IRSA-scoped permissions, so the secret value never persists as a Kubernetes Secret object unless explicitly synced (disable sync to Kubernetes Secret when not needed by downstream consumers).
+- **Prevent Secrets from reaching Git with pre-commit hooks and CI scanning**: enforce `detect-secrets` or `truffleHog` as a pre-commit hook and a CI pipeline step; additionally, use OPA/Gatekeeper to reject any ConfigMap or Secret manifest submitted via kubectl that contains high-entropy string patterns.
+- **Enforce RBAC least privilege on `secrets` resources**: audit and restrict `get`/`list`/`watch` on `secrets` via Kyverno ClusterPolicy; `list` on secrets in a namespace is as dangerous as `get` because it returns all secret values; prefer projected ServiceAccount tokens over long-lived secret-based tokens.
+- **Automate rotation end-to-end**: configure AWS Secrets Manager rotation Lambdas for database credentials and API keys; the Secrets Store CSI Driver polls for updated secret values on a configurable interval (`rotationPollInterval`) and updates the in-pod volume mount without pod restart; for cases requiring

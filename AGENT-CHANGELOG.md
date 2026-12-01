@@ -1399,3 +1399,21 @@ _Committed & pushed: yes_
 - How do you reason about and mitigate the "thundering herd" problem when a Gateway restarts or reloads configuration after a large-scale HTTPRoute update?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-01 05:30:38
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8522 chars)
+- A production EKS cluster's Kubernetes scheduler is leaving pods in `Pending` state for several minutes even though `kubectl get nodes` shows ample allocatable CPU and memory. How do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes NetworkPolicy at the egress layer — ensuring pods cannot exfiltrate data to unexpected external endpoints — while maintaining developer velocity?
+- Behavioral — Your organization is running a large EKS fleet and a post-incident review reveals that three separate major outages in the past six months were all caused by misconfigured Kubernetes resource requests and limits. How do you lead the initiative to permanently eliminate this class of failure?
+- How do you design an EKS strategy for managing and enforcing cluster-level and workload-level Kubernetes secret hygiene — ensuring Kubernetes Secrets are never stored in plaintext in etcd, never committed to Git, and are rotated automatically — across a fleet of clusters?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (7731 chars)
+- How do you design and enforce multi-tenancy isolation on a shared Gateway, and what are the failure modes when isolation breaks down?
+- A downstream client reports that large file uploads (multipart, >100 MB) through an HTTPRoute intermittently fail with 413 or time out. How do you diagnose and resolve this?
+- How does Gateway API's `HTTPRoute` interact with gRPC traffic, and what is the relationship between `HTTPRoute` and the newer `GRPCRoute` resource?
+- Describe how you would conduct a blameless post-mortem and implement follow-up controls after a Gateway misconfiguration caused a production outage affecting multiple tenants on a shared Gateway.
+
+_Committed & pushed: yes_
