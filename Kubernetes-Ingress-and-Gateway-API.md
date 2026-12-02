@@ -2977,3 +2977,32 @@ This is a classic body-size and timeout interaction problem at the proxy layer:
 - **Canary validation stage**: After applying a `Gateway` config change in staging, run a synthetic request suite against all known hostnames before promoting to production.
 - **Status-condition alerting**: Alert not just on error rates but on `HTTPRoute` condition changes (`Accepted` flipping to `False`, `ResolvedRefs` degraded) so control-plane-level misconfigurations are caught within minutes.
 - **Document and share**: Write the post-mortem with the contributing teams; share the admission policies as reusable artifacts so other platform teams benefit—this is the "blameless" part made concrete.
+
+
+---
+
+## 🗓️ Added 2026-12-02 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-02 12:52 -->
+
+### Q: How does Gateway API's `HTTPRoute` `sessionPersistence` field (introduced in experimental channel) differ from implementation-specific sticky session annotations, and what are its limitations?
+
+The `sessionPersistence` field in the experimental channel provides a spec-level, implementation-agnostic way to request cookie- or header-based session affinity, eliminating the need for annotations like `nginx.ingress.kubernetes.io/affinity`. Because it lives in the route spec, it can be validated by admission webhooks, versioned, and reasoned about across implementations that advertise support for the `SessionPersistence` extended feature. However, the field is still experimental, so not all implementations support it, and those that do may differ in cookie scoping, TTL enforcement, and failover behavior when the target backend Pod disappears. Unlike annotation-based stickiness, there is no standard status condition that tells you whether the implementation actually honored the field—you must consult conformance reports or implementation docs. For production use, always test session distribution empirically and pair the field with a `SupportedFeatures` check against the `GatewayClass` to avoid silent no-ops.
+
+---
+
+### Q: A security audit flags that an Ingress resource exposes a `/metrics` path to the public internet because the team added it to a catch-all rule. How would you redesign this in Gateway API to prevent such leakage, and what policy primitives help?
+
+The root cause is that catch-all Ingress rules make it easy to accidentally expose internal paths. With Gateway API you redesign by splitting routes by sensitivity: an external-facing `Gateway` (with a public `LoadBalancer` Service) only references `HTTPRoutes` that explicitly enumerate allowed paths, while internal paths are served by a separate internal `Gateway` bound to a private load balancer or cluster-internal IP. `ReferenceGrant` controls cross-namespace backend references, and you can attach a `SecurityPolicy` (vendor extension) or an OPA/Kyverno admission policy that rejects any `HTTPRoute` whose path matches `/metrics`, `/healthz`, or other internal prefixes on the external `GatewayClass`. Additionally, `NetworkPolicy` should be used as a defense-in-depth layer to restrict which pods can reach the metrics endpoint, independent of ingress routing. Regular conformance-gap reviews and GitOps diff checks on route manifests help catch accidental additions before they reach production.
+
+---
+
+### Q: Explain how you would diagnose and resolve a situation where a Gateway's data plane is correctly forwarding traffic, but the `HTTPRoute` status shows `ResolvedRefs: False` with reason `BackendNotFound`.
+
+`ResolvedRefs: False / BackendNotFound` means the control plane cannot resolve at least one `backendRef` in the route—most commonly because the `Service` does not exist, is in a different namespace without a `ReferenceGrant`, or the `port` name/number does not match. Start by checking the exact `message` field of the condition (`kubectl get httproute -o jsonpath='{.status.parents}'`) for the specific backend that failed. Verify the `Service` name, namespace, and port match exactly (names are case-sensitive and port must match either `name` or `number`). If the backend is cross-namespace, confirm a `ReferenceGrant` exists in the backend's namespace granting permission to the route's namespace. A common gotcha is that the data plane continues forwarding to a previously cached endpoint list even after the condition turns false—this is implementation-defined and can mask the problem in traffic tests. Fix the reference or create the missing `ReferenceGrant`, then confirm both conditions `Accepted: True` and `ResolvedRefs: True` before closing the incident.
+
+---
+
+### Q: A platform team wants to enforce a global request timeout policy across all HTTPRoutes in a cluster without requiring every application team to set timeouts individually. What are the architectural options in Gateway API, and what are the trade-offs of each?
+
+**Option 1 – `HTTPRoute` timeouts field per route:** Application teams set `timeouts.request` and `timeouts.backendRequest` in each route. This is fully spec-compliant and portable but requires policy-as-code enforcement (Kyverno/OPA) to ensure teams don't omit or exceed a maximum value; it doesn't scale well across hundreds of teams. **Option 2 – Gateway-level or listener-level timeout defaults via `PolicyAttachment` (vendor extension):** Implementations like Envoy Gateway support a `ClientTrafficPolicy` or `BackendTrafficPolicy` attached to the `Gateway` or listener that sets default timeouts for all downstream routes. This centralizes control but is implementation-specific and breaks portability. **Option 3 – Admission webhook / policy controller:** A validating webhook rejects any `HTTPRoute` that omits a timeout or exceeds the platform maximum, with a mutating webhook optionally injecting a default. This is implementation-agnostic but adds operational overhead for the webhook itself. **Option 4 – Service mesh fallback:** Push timeout enforcement into the mesh layer (e.g., Istio `VirtualService` or Linkerd `ServiceProfile`), which applies regardless of Gateway behavior. The trade-off is added mesh dependency and potential confusion when both layers enforce timeouts with different values. The recommended approach for most platform teams is Option 2 (if the implementation supports it) combined with Option 3 as a guardrail, with explicit documentation of which fields are platform-managed versus application-managed.

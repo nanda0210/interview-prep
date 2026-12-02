@@ -1417,3 +1417,21 @@ _Committed & pushed: yes_
 - Describe how you would conduct a blameless post-mortem and implement follow-up controls after a Gateway misconfiguration caused a production outage affecting multiple tenants on a shared Gateway.
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-02 12:52:00
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8023 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes HorizontalPodAutoscaler (HPA) correctness at scale — ensuring scaling decisions are based on meaningful, application-aware metrics rather than raw CPU/memory alone?
+- A production EKS cluster's IAM Roles for Service Accounts (IRSA) token mounts are suddenly causing pods to fail AWS API calls with `ExpiredTokenException` — the pods are long-running and the token TTL has elapsed. How do you diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes topology spread constraints — ensuring pods are distributed correctly across Availability Zones and nodes to meet both availability and cost objectives?
+- Behavioral — Your organization's platform team is asked to onboard a new business-critical team onto a shared EKS cluster, but that team's security review mandates complete cryptographic isolation of their Kubernetes Secrets from all other tenants, including platform administrators. How do you approach this?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (5686 chars)
+- How does Gateway API's `HTTPRoute` `sessionPersistence` field (introduced in experimental channel) differ from implementation-specific sticky session annotations, and what are its limitations?
+- A security audit flags that an Ingress resource exposes a `/metrics` path to the public internet because the team added it to a catch-all rule. How would you redesign this in Gateway API to prevent such leakage, and what policy primitives help?
+- Explain how you would diagnose and resolve a situation where a Gateway's data plane is correctly forwarding traffic, but the `HTTPRoute` status shows `ResolvedRefs: False` with reason `BackendNotFound`.
+- A platform team wants to enforce a global request timeout policy across all HTTPRoutes in a cluster without requiring every application team to set timeouts individually. What are the architectural options in Gateway API, and what are the trade-offs of each?
+
+_Committed & pushed: yes_

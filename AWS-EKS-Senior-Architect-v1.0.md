@@ -7506,3 +7506,64 @@ The fact that existing ALBs are healthy but new provisioning is broken immediate
 - **Prevent Secrets from reaching Git with pre-commit hooks and CI scanning**: enforce `detect-secrets` or `truffleHog` as a pre-commit hook and a CI pipeline step; additionally, use OPA/Gatekeeper to reject any ConfigMap or Secret manifest submitted via kubectl that contains high-entropy string patterns.
 - **Enforce RBAC least privilege on `secrets` resources**: audit and restrict `get`/`list`/`watch` on `secrets` via Kyverno ClusterPolicy; `list` on secrets in a namespace is as dangerous as `get` because it returns all secret values; prefer projected ServiceAccount tokens over long-lived secret-based tokens.
 - **Automate rotation end-to-end**: configure AWS Secrets Manager rotation Lambdas for database credentials and API keys; the Secrets Store CSI Driver polls for updated secret values on a configurable interval (`rotationPollInterval`) and updates the in-pod volume mount without pod restart; for cases requiring
+
+
+---
+
+## 🗓️ Added 2026-12-02 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-02 12:51 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes HorizontalPodAutoscaler (HPA) correctness at scale — ensuring scaling decisions are based on meaningful, application-aware metrics rather than raw CPU/memory alone?
+
+**Key points an interviewer wants to hear:**
+
+- **Custom and external metrics pipelines:** Deploy KEDA (Kubernetes Event-Driven Autoscaling) alongside or instead of vanilla HPA to drive scaling from business-meaningful signals — SQS queue depth, Kafka consumer lag, RPS from Prometheus, or DynamoDB throttle counts — using KEDA ScaledObjects with appropriate `pollingInterval` and `cooldownPeriod`.
+- **Metrics Adapter layer:** For native HPA v2, deploy the Prometheus Adapter or the AWS CloudWatch Metrics Adapter so `HorizontalPodAutoscaler` resources can reference `custom.metrics.k8s.io` or `external.metrics.k8s.io` endpoints; validate adapter scrape targets in CI.
+- **Stabilization windows and behavior tuning:** Explicitly configure `spec.behavior.scaleDown.stabilizationWindowSeconds` (e.g., 300 s) and `scaleUp` policies to prevent thrashing; treat these as required fields enforced by an OPA/Gatekeeper policy on HPA objects.
+- **Minimum replica floor tied to PDB:** Enforce via policy that every HPA-managed Deployment has a matching PodDisruptionBudget with `minAvailable ≥ 1`, preventing scale-down from violating availability guarantees.
+- **Load-testing gate in CI/CD:** Run k6 or Locust synthetic load tests in a staging EKS cluster and assert that HPA reaches the expected replica count within a defined time window before promoting to production.
+- **Observability:** Export `kube_horizontalpodautoscaler_status_*` metrics (desired, current, min, max replicas, `ScalingLimited` condition) to Grafana dashboards; alert on prolonged `ScalingLimited=true` which signals the HPA ceiling is artificially capping needed capacity.
+- **Right-sizing HPA targets relative to VPA:** Run VPA in recommendation-only mode in parallel to keep `targetAverageUtilization` thresholds calibrated to actual container sizing, avoiding a situation where over-requested pods trigger HPA too late.
+
+---
+
+### Q: A production EKS cluster's IAM Roles for Service Accounts (IRSA) token mounts are suddenly causing pods to fail AWS API calls with `ExpiredTokenException` — the pods are long-running and the token TTL has elapsed. How do you diagnose and resolve this?
+
+**Diagnosis steps:**
+
+1. Inspect the projected `serviceAccountToken` volume in the pod spec; note the `expirationSeconds` value — EKS defaults to 86 400 s (24 h) but the kubelet refreshes it at 80% of TTL, so tokens should auto-rotate.
+2. Check whether the application is **caching the token at startup** (reading `/var/run/secrets/eks.amazonaws.com/serviceaccount/token` once and storing it in memory) rather than re-reading it on each AWS SDK call — this is the most common root cause.
+3. Confirm the AWS SDK version: SDKs earlier than AWS SDK for Go v2 / Python boto3 1.9+ / Java SDK 2.x do not natively re-read the token file; they require `WebIdentityTokenFileCredentialsProvider` with file re-read on each credential refresh.
+4. Verify kubelet is healthy on the node and that the token refresh controller is not backlogged (check `kubelet` logs for `serviceaccount_token` controller errors).
+
+**Resolution:**
+
+- **Short-term:** Roll the affected pods to force new token projection; set `expirationSeconds` to a shorter window (e.g., 3 600 s) to surface the issue faster in staging.
+- **Long-term:** Mandate via admission webhook or Helm chart standards that all applications use a supported AWS SDK version with `WebIdentityTokenFileCredentialsProvider` configured to re-read the token file. Add a CI lint rule checking `aws-sdk` dependency versions.
+- **Migration path:** Evaluate EKS Pod Identity (the newer IMDS-based model) which eliminates the token file entirely and removes this class of expiry bug; plan IRSA → Pod Identity migration for affected workloads.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes topology spread constraints — ensuring pods are distributed correctly across Availability Zones and nodes to meet both availability and cost objectives?
+
+**Key points an interviewer wants to hear:**
+
+- **Mandatory baseline constraints via Mutating Webhook:** Inject a default `topologySpreadConstraint` targeting `topology.kubernetes.io/zone` with `maxSkew: 1` and `whenUnsatisfiable: ScheduleAnyway` for all Deployments that do not explicitly define one; use `DoNotSchedule` only for stateless, latency-insensitive tiers where strict spread is worth the scheduling failure risk.
+- **Node-level spread for large Deployments:** Add a second constraint targeting `kubernetes.io/hostname` with a higher `maxSkew` (e.g., 2) to prevent all replicas from landing on the same node even within an AZ, complementing rather than replacing PodAntiAffinity.
+- **Karpenter AZ-aware provisioning:** Configure Karpenter `NodePool` with `topology.kubernetes.io/zone` balanced across all AZs in the region; align EBS volume AZ provisioning with the zone selected by the scheduler using `volumeBindingMode: WaitForFirstConsumer` on StorageClasses.
+- **Cost objective balance:** Use `ScheduleAnyway` for non-critical workloads so the scheduler does not block pod placement when one AZ has transiently fewer nodes, allowing Karpenter to provision into cheaper Spot capacity rather than forcing On-Demand in a constrained AZ.
+- **Policy enforcement:** OPA/Gatekeeper `ConstraintTemplate` validates that production-tier Deployments (labeled `tier=production`) define at least one zone-level spread constraint; CI runs `kube-score` or `polaris` to catch violations before merge.
+- **Observability:** Track `scheduler_pending_pods` and `kube_pod_info` by node/zone in Grafana; alert when zone imbalance ratio exceeds 2× across the fleet, indicating drift from expected topology.
+- **Stateful workload nuance:** For StatefulSets backed by zonal EBS volumes, spread constraints must be scoped carefully — per-AZ replica sets with zone-locked PVCs are preferable over cross-AZ spread to avoid unschedulable pods when a PVC exists in a zone with no capacity.
+
+---
+
+### Q: Behavioral — Your organization's platform team is asked to onboard a new business-critical team onto a shared EKS cluster, but that team's security review mandates complete cryptographic isolation of their Kubernetes Secrets from all other tenants, including platform administrators. How do you approach this?
+
+**What a strong answer covers:**
+
+- **Acknowledge the genuine tension:** A shared cluster's etcd stores all Secrets encrypted under a single KMS key by default (via EKS envelope encryption), meaning anyone with etcd or KMS access — including platform admins — can theoretically decrypt any Secret. This is a legitimate concern for high-compliance tenants.
+- **Present the architectural options honestly:** True cryptographic isolation at the Secret level within a single cluster is not achievable with standard Kubernetes; the realistic options are (a) a dedicated cluster for the tenant, (b) externalizing secrets entirely to AWS Secrets Manager with per-tenant KMS CMKs and IRSA-scoped IAM policies, or (c) using a Vault Enterprise namespace with a tenant-specific seal.
+- **Recommended path — External Secrets Operator + per-tenant CMK:** The team's workloads reference `ExternalSecret` CRDs that pull from AWS Secrets Manager paths namespaced to their team, encrypted under a CMK whose key policy explicitly denies all IAM principals outside the tenant's AWS account and the ESO service role. Kubernetes Secrets are ephemeral and short-lived in-cluster, reducing the etcd exposure window.
+- **RBAC and audit controls:** Even with external secrets, enforce namespace-scoped RBAC so platform admins cannot `get`/`list` Secrets in the tenant namespace; demonstrate this boundary via
