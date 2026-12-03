@@ -7567,3 +7567,64 @@ The fact that existing ALBs are healthy but new provisioning is broken immediate
 - **Present the architectural options honestly:** True cryptographic isolation at the Secret level within a single cluster is not achievable with standard Kubernetes; the realistic options are (a) a dedicated cluster for the tenant, (b) externalizing secrets entirely to AWS Secrets Manager with per-tenant KMS CMKs and IRSA-scoped IAM policies, or (c) using a Vault Enterprise namespace with a tenant-specific seal.
 - **Recommended path — External Secrets Operator + per-tenant CMK:** The team's workloads reference `ExternalSecret` CRDs that pull from AWS Secrets Manager paths namespaced to their team, encrypted under a CMK whose key policy explicitly denies all IAM principals outside the tenant's AWS account and the ESO service role. Kubernetes Secrets are ephemeral and short-lived in-cluster, reducing the etcd exposure window.
 - **RBAC and audit controls:** Even with external secrets, enforce namespace-scoped RBAC so platform admins cannot `get`/`list` Secrets in the tenant namespace; demonstrate this boundary via
+
+
+---
+
+## 🗓️ Added 2026-12-03 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-03 17:00 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes pod security standards (PSS) at scale — ensuring all workloads meet required security profiles without breaking existing deployments during enforcement rollout?
+
+**Key points an interviewer wants to hear:**
+
+- **Graduated rollout via PSS modes**: Kubernetes PSS (enforced via the built-in `PodSecurity` admission controller) supports three modes — `audit`, `warn`, and `enforce`. Roll out in `audit`→`warn`→`enforce` order per namespace, with weeks between stages, using `pod-security.kubernetes.io/audit`, `warn`, and `enforce` labels.
+- **Namespace classification**: Classify namespaces into profiles (`privileged`, `baseline`, `restricted`) based on workload requirements. Infrastructure namespaces (CNI, CSI, monitoring) often need `privileged`; product workloads should target `restricted`.
+- **Policy-as-code enforcement via OPA/Gatekeeper or Kyverno**: Augment PSS with Gatekeeper ConstraintTemplates or Kyverno policies to cover gaps PSS doesn't address (e.g., disallowing specific capabilities, enforcing seccomp profiles beyond the standard profiles).
+- **Audit log–driven violation discovery**: Before enforcement, mine Kubernetes audit logs and Container Insights to identify all PSS violations in `audit` mode; build a remediation backlog and assign owners with SLAs.
+- **Exemptions pipeline**: Define a formal exemption process — runtime classes, namespace-level exemptions, or Gatekeeper exclusions — with time-bounded approvals reviewed quarterly.
+- **GitOps enforcement**: Store PSS namespace labels and policy resources in a GitOps repository (Flux/ArgoCD); any manual label removal triggers a drift alert and auto-reconciliation.
+- **Break-glass and rollback**: Maintain a documented procedure to revert namespace labels to `warn` during a P1 incident caused by PSS blocking a critical deployment, with an automatic re-enforcement scheduled within 24 hours post-resolution.
+
+---
+
+### Q: A production EKS cluster running Karpenter begins provisioning `m5.metal` bare-metal nodes for small batch workloads that only request 100m CPU and 128Mi memory — how do you diagnose and resolve this?
+
+**Key points an interviewer wants to hear:**
+
+- **Root cause — NodePool/NodeClass misconfiguration**: The most common cause is a Karpenter `NodePool` with an overly broad `instance-category` or `instance-type` requirement that includes `metal` tier instances, combined with no explicit exclusion of bare-metal families.
+- **Check Karpenter scheduling decisions**: Inspect Karpenter controller logs (`kubectl logs -n karpenter`) for the provisioning decision rationale. The `karpenter.sh/capacity-type` and `node.kubernetes.io/instance-type` well-known labels in `NodePool` requirements drive selection.
+- **Explicitly exclude bare-metal**: Add `karpenter.k8s.aws/instance-category: {NotIn: [metal]}` or use `karpenter.k8s.aws/instance-hypervisor: {In: [nitro]}` to restrict to virtualized instances only.
+- **Pod-level `nodeSelector` or `nodeAffinity`**: For batch workloads, add explicit `nodeSelector` for instance size family to prevent Karpenter from considering oversized nodes.
+- **Consolidation policy**: Enable `consolidationPolicy: WhenUnderutilized` with a short `consolidateAfter` window so over-provisioned nodes are reclaimed quickly even if they slip through.
+- **Cost guardrails**: Integrate `kubecost` or AWS Cost Anomaly Detection with a budget alert so bare-metal node provisioning triggers an immediate alert before costs accumulate.
+- **Testing**: Validate NodePool changes in a staging cluster using `karpenter-tools` drift simulation before promoting to production.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes service account token hygiene — ensuring short-lived, audience-scoped IRSA tokens, preventing long-lived token secrets, and automating rotation and revocation at scale?
+
+**Key points an interviewer wants to hear:**
+
+- **Disable auto-mounted legacy tokens**: Set `automountServiceAccountToken: false` at the `ServiceAccount` and `Pod` spec level by default; enforce via a Kyverno `ClusterPolicy` or Gatekeeper constraint that blocks any pod mounting a legacy `kubernetes.io/service-account-token` Secret type.
+- **Mandate IRSA with bounded audiences**: All service accounts needing AWS API access must use IRSA annotations (`eks.amazonaws.com/role-arn`). Configure the OIDC token with a short `expirationSeconds` (e.g., 3600 s) and an explicit `audience` matching the AWS STS endpoint, preventing token reuse across services.
+- **Detect and remediate long-lived secrets**: Run a recurring CronJob or Falco rule that scans for `Secret` resources of type `kubernetes.io/service-account-token` created after a cutoff date; alert and auto-delete with an audit trail.
+- **EKS Pod Identity as forward path**: For EKS 1.29+, migrate workloads to EKS Pod Identity (no OIDC federation overhead, per-pod credential isolation) using the `eks-pod-identity-agent` DaemonSet, treating IRSA as a migration-phase fallback.
+- **Rotation automation**: For non-IRSA tokens (e.g., CI agents), store in AWS Secrets Manager with a rotation Lambda; inject via Secrets Store CSI Driver so pods always receive current credentials without restarts.
+- **Audit and drift detection**: Enable Kubernetes audit logs filtered on `verb=create, resource=secrets, subresource=token` and pipe through CloudWatch Logs Insights to detect any manual `TokenRequest` or secret creation outside approved pipelines.
+- **Quarterly access reviews**: Enumerate all service accounts with AWS role bindings; use AWS IAM Access Analyzer to flag overly permissive roles and enforce least privilege with automated Jira remediation tickets.
+
+---
+
+### Q: Behavioral — Your team discovers that a critical EKS platform component (the VPC CNI) has a CVE rated 9.8 (Critical) with a known exploit in the wild. The fix requires a managed add-on upgrade that will trigger a rolling restart of all CNI pods across a 500-node production cluster used by 30 teams. Walk me through how you lead this response end-to-end.
+
+**Key points an interviewer wants to hear:**
+
+- **Immediate triage and blast radius assessment**: Within the first 30 minutes, confirm CVE applicability to your specific VPC CNI version (`kubectl describe daemonset aws-node -n kube-system`), determine exploitability conditions (network-accessible, requires pod exec, etc.), and assess whether any existing network controls (security groups, NACLs) partially mitigate the attack vector while patching proceeds.
+- **War-room activation**: Stand up an incident bridge with platform team leads, security, and change management. Assign roles — incident commander, comms lead, technical lead — following your existing incident runbook. Set a 2-hour decision checkpoint.
+- **Stakeholder communication**: Draft a customer advisory to all 30 team leads within 60 minutes: CVE severity, expected impact (brief CNI pod restart, negligible for healthy workloads with PDBs), maintenance window, and rollback plan. Transparency builds trust.
+- **Pre-upgrade validation**: In a lower environment, execute the managed add-on upgrade (`aws eks update-addon`) and observe CNI pod rolling restart behavior. Verify no IP allocation disruption and no pod evictions exceeding PDB limits.
+- **Staged production rollout**: Use node group–level canary approach — upgrade CNI on a small node group first, monitor for 15 minutes via CloudWatch Container Insights and VPC Flow Logs, then proceed cluster-wide. Prepare a rollback command (`aws eks update-addon --resolve-conflicts OVERWRITE` to prior version).
+- **Post-incident**: File a formal post-incident review within 48 hours covering detection lag (why was CVE not caught by your vulnerability scanning pipeline?), response timeline, and systemic improvements — e.g., subscribing to `eks-updates` SNS topic, integrating Amazon Inspector for add-on CVE alerting, and establishing a formal patch SLA policy (Critical: 24 h, High: 72 h).
+- **Process hardening**: Advocate for

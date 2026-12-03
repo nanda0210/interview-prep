@@ -3006,3 +3006,83 @@ The root cause is that catch-all Ingress rules make it easy to accidentally expo
 ### Q: A platform team wants to enforce a global request timeout policy across all HTTPRoutes in a cluster without requiring every application team to set timeouts individually. What are the architectural options in Gateway API, and what are the trade-offs of each?
 
 **Option 1 – `HTTPRoute` timeouts field per route:** Application teams set `timeouts.request` and `timeouts.backendRequest` in each route. This is fully spec-compliant and portable but requires policy-as-code enforcement (Kyverno/OPA) to ensure teams don't omit or exceed a maximum value; it doesn't scale well across hundreds of teams. **Option 2 – Gateway-level or listener-level timeout defaults via `PolicyAttachment` (vendor extension):** Implementations like Envoy Gateway support a `ClientTrafficPolicy` or `BackendTrafficPolicy` attached to the `Gateway` or listener that sets default timeouts for all downstream routes. This centralizes control but is implementation-specific and breaks portability. **Option 3 – Admission webhook / policy controller:** A validating webhook rejects any `HTTPRoute` that omits a timeout or exceeds the platform maximum, with a mutating webhook optionally injecting a default. This is implementation-agnostic but adds operational overhead for the webhook itself. **Option 4 – Service mesh fallback:** Push timeout enforcement into the mesh layer (e.g., Istio `VirtualService` or Linkerd `ServiceProfile`), which applies regardless of Gateway behavior. The trade-off is added mesh dependency and potential confusion when both layers enforce timeouts with different values. The recommended approach for most platform teams is Option 2 (if the implementation supports it) combined with Option 3 as a guardrail, with explicit documentation of which fields are platform-managed versus application-managed.
+
+
+---
+
+## 🗓️ Added 2026-12-03 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-03 17:01 -->
+
+### Q: How does Gateway API's `HTTPRoute` interact with `BackendLBPolicy` and what load-balancing algorithms are supported, and what should you do when your implementation doesn't support the policy?
+
+**Model Answer:**
+
+`BackendLBPolicy` is an experimental Gateway API resource that attaches to a `Service` (via `targetRef`) and expresses desired load-balancing behavior—algorithm (RoundRobin, LeastRequest, Random, ConsistentHash), session persistence, and health-check hints. When an `HTTPRoute` backend references that `Service`, the implementation is expected to honor the policy. Key points an interviewer wants to hear:
+
+- **Attachment model:** `BackendLBPolicy` uses the standard policy attachment pattern; it targets a `Service` directly, not an `HTTPRoute`, so it applies to any route that sends traffic to that Service.
+- **Conformance reality:** `BackendLBPolicy` is in the *experimental* channel with no mandatory conformance requirement. If the implementation ignores it, the policy's status conditions will show `Accepted: False` or `Unresolved`—use those conditions to detect silent no-ops.
+- **ConsistentHash caveats:** Hash-based algorithms require selecting a key (header, cookie, source IP). Misconfiguring the key (e.g., hashing on a header stripped upstream) silently degrades to uneven distribution.
+- **Fallback strategy:** When the implementation doesn't support `BackendLBPolicy`, configure the equivalent behavior through implementation-specific means (e.g., NGINX `upstream` directives, Envoy `ClusterLoadAssignment`) and document the gap in your conformance matrix so the team knows what is and isn't portable.
+
+---
+
+### Q: A team configures a `Gateway` with a listener on port 443 and `certificateRefs` pointing to a Secret in another namespace, but TLS termination silently falls back to plaintext. What is the most likely cause and how do you diagnose it?
+
+**Model Answer:**
+
+The most likely cause is a missing or misconfigured `ReferenceGrant` allowing the `Gateway` namespace to read the Secret from the foreign namespace. Without it, the controller cannot access the Secret and may silently continue without TLS rather than rejecting the `Gateway`. Diagnosis steps:
+
+1. **Check Gateway status conditions** – look for `ResolvedRefs: False` with reason `InvalidCertificateRef` or `RefNotPermitted`; some implementations emit a warning instead of hard-failing.
+2. **Verify ReferenceGrant** – confirm a `ReferenceGrant` exists in the *Secret's* namespace granting the `Gateway` namespace permission to reference `Secrets`.
+3. **Controller logs** – search for the Secret name; controllers often log at `warn` or `error` level when certificate resolution fails.
+4. **TLS handshake inspection** – `openssl s_client -connect <host>:443` will immediately reveal if no certificate is presented or a self-signed fallback is served.
+5. **Remediation:** Create the correct `ReferenceGrant`, or co-locate the Secret with the `Gateway` namespace using a secret synchronization tool (e.g., `external-secrets`, `kubernetes-replicator`) to avoid cross-namespace references entirely.
+
+---
+
+### Q: What is the difference between `Ingress` `ingressClassName` and Gateway API's `GatewayClass`, and what operational problems arise when both mechanisms coexist in the same cluster?
+
+**Model Answer:**
+
+`ingressClassName` is a string field on an `Ingress` resource that references an `IngressClass` object, which maps to a controller via the `controller` annotation. `GatewayClass` is a first-class cluster-scoped resource with a `controllerName` field, richer status conditions, and parameter references via `parametersRef`. Key differences and coexistence problems:
+
+- **Ownership model:** `IngressClass` has no concept of accepted/rejected status visible to users; `GatewayClass` exposes `Accepted` conditions so you know if the controller is running and owns the class.
+- **Parameter extensibility:** `GatewayClass.spec.parametersRef` allows implementation-specific cluster-wide config (e.g., default timeouts, infra provider settings); `IngressClass` has an equivalent `parameters` field but it's less consistently used.
+- **Coexistence conflicts:** Running the same underlying proxy (e.g., NGINX) as both an Ingress controller and a Gateway API implementation can lead to duplicate data-plane instances, port conflicts on node ports, and confusing metric cardinality. Teams sometimes unknowingly route traffic through the wrong proxy because both watch `Service` endpoints.
+- **Migration discipline:** Establish a clear deprecation timeline, use different controller names for Ingress vs Gateway API implementations, and use admission webhooks to block new `Ingress` resources once migration is complete, forcing teams onto `HTTPRoute`.
+
+---
+
+### Q: Describe how you would design a Gateway API-based canary release system that supports both header-based override routing (for internal QA) and percentage-based traffic splitting (for gradual rollout), simultaneously on the same hostname.
+
+**Model Answer:**
+
+This requires composing two `HTTPRoute` rules on the same hostname with correct precedence. Gateway API evaluates more-specific matches first, so place the header-based rule above the weight-based rule:
+
+```yaml
+rules:
+- matches:
+  - headers:
+    - name: X-Canary
+      value: "true"
+  backendRefs:
+  - name: svc-canary
+    weight: 1        # effectively 100% when this rule matches
+- matches:
+  - path:
+      type: PathPrefix
+      value: /
+  backendRefs:
+  - name: svc-stable
+    weight: 90
+  - name: svc-canary
+    weight: 10
+```
+
+Key design considerations:
+
+- **Precedence guarantee:** The header match rule is more specific and wins for internal QA requests carrying `X-Canary: true`; all others fall through to the weight split.
+- **Atomic weight adjustment:** Incrementing canary weight (10→25→50→100) requires patching a single `HTTPRoute`; pair with a GitOps pipeline and progressive delivery controller (Flagger, Argo Rollouts) that updates weights based on error-rate signals from your observability stack.
+- **State leakage prevention:** Ensure the `X-Canary` header is stripped by the Gateway before reaching backends (using `RequestHeaderModifier`) so internal routing signals don't leak to application logic or external clients.
+- **Rollback:** Dropping canary weight to 0 and removing the backend ref is near-instant; test this rollback path in staging under load to validate the implementation's reload behavior and in-flight request draining.

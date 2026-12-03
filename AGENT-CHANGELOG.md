@@ -1435,3 +1435,21 @@ _Committed & pushed: yes_
 - A platform team wants to enforce a global request timeout policy across all HTTPRoutes in a cluster without requiring every application team to set timeouts individually. What are the architectural options in Gateway API, and what are the trade-offs of each?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-03 17:01:22
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8193 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes pod security standards (PSS) at scale — ensuring all workloads meet required security profiles without breaking existing deployments during enforcement rollout?
+- A production EKS cluster running Karpenter begins provisioning `m5.metal` bare-metal nodes for small batch workloads that only request 100m CPU and 128Mi memory — how do you diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes service account token hygiene — ensuring short-lived, audience-scoped IRSA tokens, preventing long-lived token secrets, and automating rotation and revocation at scale?
+- Behavioral — Your team discovers that a critical EKS platform component (the VPC CNI) has a CVE rated 9.8 (Critical) with a known exploit in the wild. The fix requires a managed add-on upgrade that will trigger a rolling restart of all CNI pods across a 500-node production cluster used by 30 teams. Walk me through how you lead this response end-to-end.
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (6577 chars)
+- How does Gateway API's `HTTPRoute` interact with `BackendLBPolicy` and what load-balancing algorithms are supported, and what should you do when your implementation doesn't support the policy?
+- A team configures a `Gateway` with a listener on port 443 and `certificateRefs` pointing to a Secret in another namespace, but TLS termination silently falls back to plaintext. What is the most likely cause and how do you diagnose it?
+- What is the difference between `Ingress` `ingressClassName` and Gateway API's `GatewayClass`, and what operational problems arise when both mechanisms coexist in the same cluster?
+- Describe how you would design a Gateway API-based canary release system that supports both header-based override routing (for internal QA) and percentage-based traffic splitting (for gradual rollout), simultaneously on the same hostname.
+
+_Committed & pushed: yes_
