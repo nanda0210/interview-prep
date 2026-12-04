@@ -7628,3 +7628,62 @@ The fact that existing ALBs are healthy but new provisioning is broken immediate
 - **Staged production rollout**: Use node group–level canary approach — upgrade CNI on a small node group first, monitor for 15 minutes via CloudWatch Container Insights and VPC Flow Logs, then proceed cluster-wide. Prepare a rollback command (`aws eks update-addon --resolve-conflicts OVERWRITE` to prior version).
 - **Post-incident**: File a formal post-incident review within 48 hours covering detection lag (why was CVE not caught by your vulnerability scanning pipeline?), response timeline, and systemic improvements — e.g., subscribing to `eks-updates` SNS topic, integrating Amazon Inspector for add-on CVE alerting, and establishing a formal patch SLA policy (Critical: 24 h, High: 72 h).
 - **Process hardening**: Advocate for
+
+
+---
+
+## 🗓️ Added 2026-12-04 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-04 22:19 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes cluster autoscaling coexistence — ensuring Karpenter and Cluster Autoscaler do not conflict when both are present during a migration period?
+
+**Key points an interviewer wants to hear:**
+
+- **Phased ownership boundaries:** Partition node groups so Cluster Autoscaler (CA) exclusively manages legacy managed node groups (via `cluster-autoscaler.kubernetes.io/safe-to-evict` and node group tags) while Karpenter owns its own `NodePool`-scoped nodes; ensure CA's `--node-group-auto-discovery` selector tags never match Karpenter-provisioned nodes.
+- **Taint-based workload steering:** Apply a dedicated taint (e.g., `scheduling.sh/karpenter=true:NoSchedule`) to Karpenter NodePools and add tolerations only to workloads being migrated, preventing CA from competing to place the same pods.
+- **Disable CA scale-down on Karpenter nodes:** Set the `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` annotation and ensure Karpenter's `consolidationPolicy` owns deprovisioning of its own nodes; CA must not attempt to drain them.
+- **Single source of truth for metrics:** Route all scaling-relevant Prometheus metrics (pending pods, node utilization) to a shared dashboard; alert on any node created by an unexpected scaler using node label `karpenter.sh/nodepool` vs. CA-managed labels.
+- **Graduated cut-over plan:** Migrate one workload namespace at a time, verify Karpenter handles full lifecycle, then remove the corresponding CA node group. Never run both scalers targeting the same instance type family in the same AZ simultaneously.
+- **Operational guard-rails:** Use an OPA/Gatekeeper policy to reject any new `NodeGroup` creation that would overlap with an active Karpenter `NodePool` instance-type list, preventing accidental re-introduction of CA control.
+
+---
+
+### Q: A production EKS cluster's AWS VPC CNI is showing `ipamd` running out of available IP addresses on nodes even though the VPC CIDR has significant free space — pods remain `Pending`. How do you diagnose and resolve this?
+
+**Key points an interviewer wants to hear:**
+
+- **Distinguish node-level vs. VPC-level exhaustion:** SSH to or exec into the ipamd pod and run `aws-cni-support.sh`; check `kubectl describe node` for `vpc.amazonaws.com/pod-eni` and `vpc.amazonaws.com/eni` allocatable counts. If the VPC CIDR is free, the problem is per-node ENI/IP slot exhaustion, not VPC-wide.
+- **ENI and IP slot arithmetic:** Each instance type has a hard cap on ENI count and secondary IPs per ENI (from EC2 instance limits). With prefix delegation disabled, `WARM_ENI_TARGET` and `WARM_IP_TARGET` env vars cause ipamd to pre-warm aggressively; verify node instance type and calculate `max_pods = (ENIs × (IPs_per_ENI − 1)) + 2`.
+- **Prefix delegation misconfiguration:** If prefix delegation is enabled (`ENABLE_PREFIX_DELEGATION=true`) but the subnet lacks `/28` prefix availability (subnet is fragmented), ipamd silently falls back or errors. Check ipamd logs for `failed to allocate prefix` and use the VPC subnet CIDR visualizer to confirm contiguous `/28` space.
+- **Subnet-level IP exhaustion masking:** Even with VPC space free, if the specific subnets tagged for the node group are small and exhausted, pods stay `Pending`. Verify with `aws ec2 describe-subnets` for `AvailableIpAddressCount` on each AZ subnet the node group uses.
+- **Immediate mitigation:** Add secondary CIDR blocks (e.g., `100.64.0.0/16` RFC 6598) to the VPC and new subnets in each AZ; configure `ENI_CONFIG_LABEL_DEF` with `ENIConfig` CRDs per AZ. This is the standard EKS scale-out pattern for IP-exhausted clusters.
+- **Long-term remediation:** Enable prefix delegation with properly sized subnets, tune `MINIMUM_IP_TARGET` and `WARM_PREFIX_TARGET`, and enforce subnet sizing standards (minimum `/23` per AZ) via AWS Config rules applied at account level.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes cost attribution and chargeback — ensuring per-team, per-environment, and per-workload cloud cost visibility at the namespace and pod level on shared clusters?
+
+**Key points an interviewer wants to hear:**
+
+- **Labeling taxonomy as the foundation:** Enforce mandatory labels (`team`, `env`, `app`, `cost-center`) on all pods via a Gatekeeper `ConstraintTemplate`; without consistent labels, cost tools cannot slice accurately. Validate label presence at admission time, not post-hoc.
+- **Kubecost or OpenCost deployment:** Deploy Kubecost (or the CNCF OpenCost project) with Prometheus as backend; configure it to read AWS Spot and On-Demand pricing from the AWS Pricing API and correlate with actual EC2, EBS, EFS, and data-transfer costs via the AWS Cost and Usage Report (CUR) S3 export.
+- **Namespace-to-team mapping:** Map namespaces 1:1 or N:1 to cost centers; expose per-namespace reports via Kubecost's `/allocation` API. Feed these into a Grafana dashboard or push aggregated CSV reports to S3 for finance team consumption.
+- **Shared resource overhead allocation:** Decide on an overhead model — proportional (shared system pods charged proportionally to namespace CPU/memory consumption) or fixed (platform tax billed equally per team). Document the model in a cost governance charter so teams cannot dispute methodology.
+- **AWS-native layering:** Use AWS Cost Allocation Tags (`kubernetes.io/cluster/<name>`, `karpenter.sh/nodepool`) mapped to AWS-level tags on EC2 instances; this provides a cross-check between Kubecost in-cluster accounting and the AWS billing console.
+- **Chargeback workflow:** Publish monthly per-team reports, trigger Slack alerts when a team's projected monthly cost exceeds a threshold, and enforce ResourceQuota as a hard cost ceiling backstop. Tie chargeback data to quarterly planning cycles with engineering leads.
+- **Continuous accuracy validation:** Reconcile Kubecost totals against the CUR monthly; acceptable variance is <5%. Drift above that signals missing labels or untracked shared resources (e.g., NAT Gateway egress, cross-AZ traffic).
+
+---
+
+### Q: Behavioral — You are a senior EKS architect and a critical production deployment fails during a planned maintenance window because a mutating admission webhook your team owns introduced an unexpected container environment variable that overrode an application secret, causing authentication failures at 2 AM. Walk me through how you handled it and what you changed structurally afterward.
+
+**Key points an interviewer wants to hear:**
+
+- **Immediate incident response:** Describe triaging quickly by correlating the deployment timestamp with the webhook invocation logs in CloudWatch (audit log `mutatingwebhookconfigurations` entries), isolating the specific mutation, and rolling back the deployment within the RTO window — not by disabling the webhook broadly, which would have unknown blast radius.
+- **Root cause clarity:** The webhook lacked a `namespaceSelector` or `objectSelector` to scope its mutations; a code change had introduced a generic env-var injection for all pods without adequate integration testing against the specific application's secret naming convention.
+- **Blameless postmortem leadership:** Facilitated a postmortem within 48 hours, invited both the platform team and the application team, focused on systemic failures (no staging parity, no webhook dry-run testing, inadequate change communication) rather than individual blame.
+- **Structural changes implemented:**
+  - Added `reinvocationPolicy: IfNeeded` and strict `objectSelector` label filters so the webhook only mutates explicitly opted-in pods.
+  - Built a webhook integration test suite (using `kwok` or a local kind cluster) that runs against representative pods from every major application team before any webhook change is promoted.
+  - Established a "webhook change freeze" policy during scheduled maintenance windows unless the change is specifically part of that window's

@@ -1453,3 +1453,21 @@ _Committed & pushed: yes_
 - Describe how you would design a Gateway API-based canary release system that supports both header-based override routing (for internal QA) and percentage-based traffic splitting (for gradual rollout), simultaneously on the same hostname.
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-04 22:19:38
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8073 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes cluster autoscaling coexistence — ensuring Karpenter and Cluster Autoscaler do not conflict when both are present during a migration period?
+- A production EKS cluster's AWS VPC CNI is showing `ipamd` running out of available IP addresses on nodes even though the VPC CIDR has significant free space — pods remain `Pending`. How do you diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes cost attribution and chargeback — ensuring per-team, per-environment, and per-workload cloud cost visibility at the namespace and pod level on shared clusters?
+- Behavioral — You are a senior EKS architect and a critical production deployment fails during a planned maintenance window because a mutating admission webhook your team owns introduced an unexpected container environment variable that overrode an application secret, causing authentication failures at 2 AM. Walk me through how you handled it and what you changed structurally afterward.
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (5827 chars)
+- How does Gateway API's `HTTPRoute` handle header-based routing, and what are the gotchas when routing on headers injected by a previous proxy or sidecar?
+- A production incident reveals that a Gateway's backing LoadBalancer Service IP changed after a cloud provider event, breaking all DNS. Walk through how you design to prevent and recover from this.
+- What is the purpose of the `parentRef.namespace` field on an `HTTPRoute`, and what are the security and operational implications of cross-namespace route-to-gateway attachment?
+- Describe how you would diagnose and resolve a situation where an HTTPRoute reports `ResolvedRefs: True` but a subset of backends receive zero traffic despite being healthy.
+
+_Committed & pushed: yes_
