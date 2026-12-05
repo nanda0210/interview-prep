@@ -7687,3 +7687,40 @@ The fact that existing ALBs are healthy but new provisioning is broken immediate
   - Added `reinvocationPolicy: IfNeeded` and strict `objectSelector` label filters so the webhook only mutates explicitly opted-in pods.
   - Built a webhook integration test suite (using `kwok` or a local kind cluster) that runs against representative pods from every major application team before any webhook change is promoted.
   - Established a "webhook change freeze" policy during scheduled maintenance windows unless the change is specifically part of that window's
+
+
+---
+
+## 🗓️ Added 2026-12-05 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-05 22:09 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes pod topology and zone-aware routing — ensuring traffic stays within the same availability zone to reduce cross-AZ data transfer costs without sacrificing availability?
+
+**Model Answer:**
+
+The core mechanism is Kubernetes **Topology Aware Routing** (formerly Topology Aware Hints), enabled via the `service.kubernetes.io/topology-mode: Auto` annotation on Services, which instructs kube-proxy or the CNI to prefer endpoints in the same AZ as the caller. Pair this with **topology spread constraints** (`topologyKey: topology.kubernetes.io/zone`) on Deployments so replicas are distributed across AZs rather than concentrated, giving the routing hints valid local endpoints to use. For Istio-based clusters, configure `DestinationRule` with `localityLbSetting` to weight traffic toward same-region/same-zone endpoints with an outlier-detection fallback. Use **AWS VPC CNI's** `ENABLE_PREFIX_DELEGATION` together with per-AZ node groups or Karpenter `topologySpreadConstraints` to ensure each AZ has adequate IP capacity. Enforce the pattern at the platform layer with an OPA/Gatekeeper policy that warns or blocks Services missing the topology annotation for cost-sensitive namespaces. Monitor effectiveness by tagging CloudWatch `DataTransfer` metrics per AZ and correlating with Kubecost's network cost allocation. The key trade-off: if one AZ loses all healthy pods for a service, traffic must still cross AZs, so tune `minDomains` and `whenUnsatisfiable: ScheduleAnyway` to maintain availability as the safety valve.
+
+---
+
+### Q: A production EKS cluster's Karpenter node provisioner is successfully launching nodes, but new pods remain `ContainerCreating` for 3–5 minutes after the node reaches `Ready` state — how do you systematically diagnose and resolve this?
+
+**Model Answer:**
+
+Start with `kubectl describe pod <pod>` — the most common cause at this stage is a slow image pull, so check whether the node is pulling a large image cold from ECR with no local cache. Enable **ECR pull-through cache** and pre-populate AMI-baked images for critical workloads to eliminate cold-pull latency. If the event shows `MountVolume.WaitForFirstConsumer`, the EBS CSI Driver is waiting for a volume to attach — verify `volumeBindingMode: WaitForFirstConsumer` on the StorageClass and that the PVC AZ matches the node AZ (Karpenter must be constrained via `topology.kubernetes.io/zone`). If the bottleneck is the **VPC CNI `ipamd`** assigning an IP — check `ipamd` logs for `add_network` latency; on prefix-delegation mode, a cold node may need to allocate a new `/28` prefix, adding seconds. Slow Secrets Store CSI Driver mounts (Secrets Manager API calls timing out) show up as `failed to sync secret store` in events — set aggressive timeouts and ensure the node's IRSA role has correct permissions before the pod lands. For sidecar injection scenarios, an overloaded webhook or one missing `failurePolicy: Ignore` on `timeoutSeconds` can stall the admission chain. Instrument with **AWS X-Ray or OpenTelemetry** traces on the CSI and webhook paths, and set Karpenter `startupTaints` so pods do not schedule until DaemonSets (CNI, CSI node plugin) are ready, using a post-start lifecycle hook or a node readiness custom condition.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes control plane audit log–driven threat detection — ensuring API server audit events are operationalized for real-time security alerting at scale?
+
+**Model Answer:**
+
+EKS publishes control plane **audit logs** to CloudWatch Logs (`/aws/eks/<cluster>/cluster`) when enabled in the cluster logging configuration; enable at minimum `audit` and `authenticator` log types. Stream these logs into a **Kinesis Data Firehose → S3 / OpenSearch** pipeline for scalable querying, or use **Amazon Security Lake** (OCSF normalization) to consolidate with other AWS log sources. Deploy **Amazon GuardDuty EKS Protection**, which natively consumes EKS audit logs and surfaces findings like `Execution:Kubernetes/ExecInPod`, `PrivilegeEscalation:Kubernetes/PrivilegedContainer`, and anomalous API call patterns without custom rule authoring. For custom detections, write **CloudWatch Metric Filters** or **EventBridge rules** targeting high-signal audit events: `create`/`delete` on ClusterRoleBinding, `exec` into pods in sensitive namespaces, and `update` on `aws-auth` ConfigMap. Integrate findings into your SIEM (Splunk, Security Hub) via EventBridge → SNS → Lambda normalization. Enforce audit policy granularity with a custom `--audit-policy-file` — EKS managed control plane does not expose this directly, so compensate by enriching audit logs post-hoc with Falco running as a DaemonSet for kernel-level syscall correlation. Gate cluster access reviews quarterly: use audit log analysis to surface service accounts and IAM principals making zero API calls and remove them, closing the blast radius of credential theft.
+
+---
+
+### Q: Behavioral — Your organization's security and compliance team issues a mandate requiring that all EKS workloads achieve SOC 2 Type II and PCI-DSS compliance within six months. You are the lead EKS architect. Walk through how you structure and execute this program.
+
+**Model Answer:**
+
+I begin with a **gap assessment** by mapping SOC 2 Trust Service Criteria and PCI-DSS requirements (particularly Req. 2, 6, 7, 8, 10, 11) to EKS control surfaces: node hardening, network segmentation, secrets management, audit logging, and change management. I engage the compliance team early to establish a shared control responsibility matrix — AWS manages the EKS control plane, we own the data plane and application layer. The first 30 days focus on quick wins: enabling EKS control plane audit logs, GuardDuty EKS Protection, enforcing Pod Security Standards at `restricted` level, and rotating all long-lived IAM credentials to IRSA. For network segmentation (PCI scope reduction), I isolate cardholder data environment workloads into dedicated node groups in a dedicated VPC with strict NetworkPolicies and no cross-namespace communication. I implement **CIS EKS Benchmark** scanning via `kube-bench` as a Kubernetes Job in CI and in-cluster nightly, with findings tracked as JIRA tickets with SLA ownership. Secrets are migrated entirely to Secrets Manager via the Secrets Store CSI Driver, with automatic rotation and no plaintext in ConfigMaps. For audit evidence, I build automated compliance dashboards in Security Hub and schedule quarterly access reviews. The hardest part is cultural: I run working sessions with each product team, treating compliance controls as paved-road platform features (pre-built Terraform modules, Helm chart defaults) rather than burdens, which accelerates adoption and avoids shadow IT workarounds that create audit findings.

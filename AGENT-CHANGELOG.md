@@ -1471,3 +1471,21 @@ _Committed & pushed: yes_
 - Describe how you would diagnose and resolve a situation where an HTTPRoute reports `ResolvedRefs: True` but a subset of backends receive zero traffic despite being healthy.
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-05 22:09:36
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (6991 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes pod topology and zone-aware routing — ensuring traffic stays within the same availability zone to reduce cross-AZ data transfer costs without sacrificing availability?
+- A production EKS cluster's Karpenter node provisioner is successfully launching nodes, but new pods remain `ContainerCreating` for 3–5 minutes after the node reaches `Ready` state — how do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes control plane audit log–driven threat detection — ensuring API server audit events are operationalized for real-time security alerting at scale?
+- Behavioral — Your organization's security and compliance team issues a mandate requiring that all EKS workloads achieve SOC 2 Type II and PCI-DSS compliance within six months. You are the lead EKS architect. Walk through how you structure and execute this program.
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (6421 chars)
+- How does Gateway API's `HTTPRoute` handle traffic splitting across backends in different namespaces, and what RBAC and `ReferenceGrant` configuration is required to make it work safely?
+- A team wants to implement canary deployments using `HTTPRoute` where only requests carrying a specific cookie value go to the canary backend. Walk through the exact resource configuration and explain the precedence rules that apply.
+- What is the purpose of Gateway API's `infrastructure.parametersRef` on a `GatewayClass`, and how does it differ from the `parametersRef` on a `Gateway` itself? What are the operational risks of each?
+- Describe how you would diagnose and resolve a situation where an `HTTPRoute` is `Accepted` by the Gateway but requests return HTTP 404 from the Gateway itself (not the backend), even though the backend Pods are healthy.
+
+_Committed & pushed: yes_
