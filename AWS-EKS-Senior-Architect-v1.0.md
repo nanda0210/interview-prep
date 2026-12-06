@@ -7724,3 +7724,66 @@ EKS publishes control plane **audit logs** to CloudWatch Logs (`/aws/eks/<cluste
 **Model Answer:**
 
 I begin with a **gap assessment** by mapping SOC 2 Trust Service Criteria and PCI-DSS requirements (particularly Req. 2, 6, 7, 8, 10, 11) to EKS control surfaces: node hardening, network segmentation, secrets management, audit logging, and change management. I engage the compliance team early to establish a shared control responsibility matrix — AWS manages the EKS control plane, we own the data plane and application layer. The first 30 days focus on quick wins: enabling EKS control plane audit logs, GuardDuty EKS Protection, enforcing Pod Security Standards at `restricted` level, and rotating all long-lived IAM credentials to IRSA. For network segmentation (PCI scope reduction), I isolate cardholder data environment workloads into dedicated node groups in a dedicated VPC with strict NetworkPolicies and no cross-namespace communication. I implement **CIS EKS Benchmark** scanning via `kube-bench` as a Kubernetes Job in CI and in-cluster nightly, with findings tracked as JIRA tickets with SLA ownership. Secrets are migrated entirely to Secrets Manager via the Secrets Store CSI Driver, with automatic rotation and no plaintext in ConfigMaps. For audit evidence, I build automated compliance dashboards in Security Hub and schedule quarterly access reviews. The hardest part is cultural: I run working sessions with each product team, treating compliance controls as paved-road platform features (pre-built Terraform modules, Helm chart defaults) rather than burdens, which accelerates adoption and avoids shadow IT workarounds that create audit findings.
+
+
+---
+
+## 🗓️ Added 2026-12-06 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-06 22:15 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes cluster upgrade safety — ensuring zero-downtime control plane and data plane upgrades across a large multi-team fleet?
+
+**Model Answer:**
+
+Cluster upgrades on EKS require a layered, phased approach to avoid downtime:
+
+- **Control plane first:** EKS upgrades the control plane in-place with no downtime, but you must validate that all add-ons (CoreDNS, kube-proxy, VPC CNI, EBS CSI) are version-compatible with the target Kubernetes minor version *before* initiating the upgrade; use `aws eks describe-addon-versions` to confirm.
+- **Skew policy enforcement:** Kubernetes supports only a one-minor-version skew between control plane and nodes; enforce this by upgrading managed node groups or Karpenter `EC2NodeClass` AMI families immediately after the control plane, never allowing drift beyond one version.
+- **Pre-upgrade validation gate:** Run automated pre-flight checks (e.g., Pluto for deprecated API detection, `kubectl deprecations`, or Fairwinds Insights) in CI pipelines against all manifests and Helm charts to catch removed API versions (e.g., `policy/v1beta1 PodSecurityPolicy`, `networking.k8s.io/v1beta1 Ingress`) before upgrade day.
+- **Canary cluster pattern:** Maintain a non-production "shadow" cluster one version ahead; application teams validate workloads there on a defined schedule before the production upgrade window.
+- **Node rollout strategy:** For managed node groups, use `UPDATE_CONFIG` with `maxUnavailable` set to a low percentage; for Karpenter, update the `amiSelectorTerms` to the new EKS-optimized AMI and trigger rolling drift via `kubectl annotate nodepool`; PDBs protect workloads during node drain.
+- **Add-on sequencing:** Upgrade CoreDNS and kube-proxy first (they affect cluster-wide networking), then VPC CNI, then storage CSI drivers, then cluster-level operators (cert-manager, external-dns); use GitOps pipelines to enforce ordering.
+- **Rollback posture:** EKS control plane downgrades are not supported; your rollback plan must be a parallel cluster with traffic shifted at the DNS/NLB layer, reinforcing the value of blue/green cluster topology for critical environments.
+
+---
+
+### Q: A production EKS cluster's Karpenter-managed nodes are being terminated before pods complete long-running batch jobs — jobs are failing mid-execution even though `terminationGracePeriodSeconds` is set high. What is your diagnosis and remediation approach?
+
+**Model Answer:**
+
+This is a classic interaction between Karpenter's consolidation/expiry logic and batch workload lifecycle:
+
+- **Root cause — Karpenter disruption budget not configured:** By default, Karpenter's consolidation will drain and terminate nodes regardless of running pod duration; the `NodePool` `disruption` block must specify `consolidateAfter`, `expireAfter`, and critically a `budgets` stanza limiting how many nodes can be disrupted concurrently and during what time windows.
+- **`do-not-disrupt` annotation:** For long-running batch pods, the application controller or job template should apply the annotation `karpenter.sh/do-not-disrupt: "true"` to the pod; Karpenter will not voluntarily evict that node while such a pod is running — this is the most direct fix.
+- **Spot interruption vs. consolidation confusion:** Distinguish whether termination is due to Spot reclaim (Node Termination Handler publishes a 2-minute warning event; check CloudTrail for `SpotInstanceInterruptionWarning`), voluntary consolidation, or `expireAfter` TTL; each requires a different remedy.
+- **`terminationGracePeriodSeconds` misconception:** This field controls how long the kubelet waits *after SIGTERM* before SIGKILL — it does not prevent Karpenter from initiating node drain; if grace period exceeds the drain timeout configured on the node, the pod will still be killed.
+- **Job restart policy:** Ensure batch jobs use `restartPolicy: OnFailure` or the controlling framework (Argo Workflows, Volcano) supports checkpointing; `do-not-disrupt` prevents voluntary eviction but Spot interruptions remain involuntary — jobs must be resumable.
+- **NodePool `expireAfter` tuning:** If nodes are expiring on a TTL (e.g., 24h for compliance), set `expireAfter` to a value safely longer than the maximum expected job duration, or scope batch workloads to a dedicated `NodePool` with a longer TTL and no consolidation.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes egress traffic control to external AWS services — ensuring workloads access only authorized AWS APIs, reducing blast radius of compromised pods, and meeting compliance requirements?
+
+**Model Answer:**
+
+Controlling pod-to-AWS-service egress requires layering network controls, IAM, and observability:
+
+- **VPC Endpoints as the primary control surface:** Deploy Interface VPC Endpoints (PrivateLink) for all AWS services workloads require (S3, STS, ECR, Secrets Manager, etc.) and enforce `aws:SourceVpc` or `aws:SourceVpce` conditions in endpoint policies to restrict which VPCs and principals can call through each endpoint; this keeps traffic off the public internet entirely.
+- **NetworkPolicy for pod-level egress:** Use Cilium or Calico to enforce `NetworkPolicy` egress rules at the pod level — restrict pods to only the CIDR ranges of the specific VPC endpoint ENIs or the VPC endpoint DNS names; this prevents a compromised pod from reaching arbitrary internet endpoints.
+- **IRSA least privilege:** Each workload's IAM role should permit only the specific `s3:GetObject` / `secretsmanager:GetSecretValue` actions on specific resource ARNs; combine with an SCP at the AWS Organization level using `aws:PrincipalTag` conditions to prevent privilege escalation even if a role is stolen.
+- **DNS-based egress filtering:** Deploy a filtering DNS resolver (Route 53 Resolver DNS Firewall, or a Squid/mitmproxy in a dedicated egress VPC) to block resolution of non-allowlisted FQDNs; this catches traffic that bypasses IP-based NetworkPolicy via dynamic endpoints.
+- **Cilium FQDN policies:** If using Cilium, `CiliumNetworkPolicy` supports `toFQDNs` rules — pods can be restricted to `*.s3.amazonaws.com` and `sts.amazonaws.com` explicitly, enforced at the eBPF layer with DNS interception.
+- **Audit and compliance:** Enable VPC Flow Logs and Route 53 Resolver query logs shipped to CloudWatch/S3; use Athena or Security Lake to alert on any pod communicating with non-approved CIDRs; this satisfies PCI-DSS and SOC 2 egress control requirements.
+- **Mutual enforcement with Kyverno/OPA:** Enforce via admission policy that all Deployments declare a specific label mapping to an approved egress profile, which the NetworkPolicy automation controller uses to reconcile the correct egress rules per namespace.
+
+---
+
+### Q: Behavioral — Your organization's platform team is under pressure to support 50 teams on EKS, but your current cluster onboarding process takes two weeks per team and is entirely manual. How do you redesign the process, and how do you get organizational buy-in?
+
+**Model Answer:**
+
+This is a platform engineering maturity and organizational change problem as much as a technical one:
+
+- **Diagnose the bottleneck first:** Map the current two-week process step-by-step — typically the delays are in IAM role creation, namespace provisioning, network CIDR allocation, secrets access approvals, and security review sign-offs, not the Kubernetes configuration itself; attack the longest-pole items with automation first.
+- **Self-service onboarding platform:** Build a "cluster vending" abstraction — a Git-based onboarding form (a YAML PR to a central `teams` repository) that triggers a GitOps pipeline (Argo CD ApplicationSet or Terraform with Atlantis) to provision the namespace, ResourceQuota, LimitRange, NetworkPolicy, IRSA roles, and Argo CD `AppProject` atomically; target <30 minutes end-to-end.

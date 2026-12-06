@@ -1489,3 +1489,21 @@ _Committed & pushed: yes_
 - Describe how you would diagnose and resolve a situation where an `HTTPRoute` is `Accepted` by the Gateway but requests return HTTP 404 from the Gateway itself (not the backend), even though the backend Pods are healthy.
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-06 22:15:36
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8024 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes cluster upgrade safety — ensuring zero-downtime control plane and data plane upgrades across a large multi-team fleet?
+- A production EKS cluster's Karpenter-managed nodes are being terminated before pods complete long-running batch jobs — jobs are failing mid-execution even though `terminationGracePeriodSeconds` is set high. What is your diagnosis and remediation approach?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes egress traffic control to external AWS services — ensuring workloads access only authorized AWS APIs, reducing blast radius of compromised pods, and meeting compliance requirements?
+- Behavioral — Your organization's platform team is under pressure to support 50 teams on EKS, but your current cluster onboarding process takes two weeks per team and is entirely manual. How do you redesign the process, and how do you get organizational buy-in?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (5879 chars)
+- How does Gateway API handle cross-namespace policy attachment with `targetRef`, and what prevents a malicious tenant from attaching a policy to a resource they don't own?
+- What is the purpose of `AllowedRoutes` on a Gateway listener, and how do you use it to implement a "namespace ownership" model where application teams cannot attach routes to infrastructure-owned listeners?
+- A team reports that after adding a second `HTTPRoute` for the same hostname, some previously working routes from the first `HTTPRoute` silently stopped matching. Walk through the conflict resolution rules and how you would diagnose this.
+- How do you safely rotate TLS certificates referenced by a Gateway listener's `certificateRefs`, and what are the risks of naive Secret replacement?
+
+_Committed & pushed: yes_
