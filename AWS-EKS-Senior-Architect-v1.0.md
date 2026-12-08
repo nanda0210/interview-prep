@@ -7787,3 +7787,68 @@ This is a platform engineering maturity and organizational change problem as muc
 
 - **Diagnose the bottleneck first:** Map the current two-week process step-by-step — typically the delays are in IAM role creation, namespace provisioning, network CIDR allocation, secrets access approvals, and security review sign-offs, not the Kubernetes configuration itself; attack the longest-pole items with automation first.
 - **Self-service onboarding platform:** Build a "cluster vending" abstraction — a Git-based onboarding form (a YAML PR to a central `teams` repository) that triggers a GitOps pipeline (Argo CD ApplicationSet or Terraform with Atlantis) to provision the namespace, ResourceQuota, LimitRange, NetworkPolicy, IRSA roles, and Argo CD `AppProject` atomically; target <30 minutes end-to-end.
+
+
+---
+
+## 🗓️ Added 2026-12-08 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-08 03:59 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes persistent volume lifecycle — ensuring storage provisioning, reclaim policies, and cross-AZ attachment behavior do not cause data loss or availability incidents at scale?
+
+**Key points an interviewer wants to hear:**
+
+- **StorageClass design**: Define per-environment StorageClasses with explicit `reclaimPolicy: Retain` for production StatefulSets and `Delete` only for ephemeral/dev workloads; never rely on the default class for critical data.
+- **Cross-AZ pinning**: EBS volumes are AZ-scoped, so configure `volumeBindingMode: WaitForFirstConsumer` on all EBS-backed StorageClasses to ensure volumes are provisioned in the same AZ as the scheduling node, preventing unattachable PVCs after node failure.
+- **Topology-aware scheduling**: Pair `WaitForFirstConsumer` with pod topology spread constraints and node affinity so that StatefulSet replicas land in predictable AZs and failover doesn't cross AZ boundaries unexpectedly.
+- **PVC protection and audit**: Enable the `PVCProtection` admission plugin (on by default in modern EKS) and set up CloudWatch/Prometheus alerts on PVCs stuck in `Terminating` or `Pending` for more than a threshold period.
+- **Snapshot and backup policy**: Enforce regular EBS snapshots via AWS Data Lifecycle Manager or Velero with Restic/CSI snapshot hooks; validate restores in a staging cluster quarterly.
+- **Multi-AZ stateful workloads**: For true HA, design toward EFS (ReadWriteMany) for shared data or replicated databases (RDS, Aurora) rather than attempting multi-attach EBS, which is limited to `io1/io2` and requires application-level coordination.
+- **Orphaned volume detection**: Run a periodic Lambda or Kubernetes job that cross-references AWS EBS volumes tagged by the CSI driver against live PV objects to detect and flag unattached volumes accumulating cost or holding sensitive data.
+
+---
+
+### Q: A production EKS cluster's Kubernetes control plane suddenly begins returning `HTTP 429 Too Many Requests` errors to all kubeconfig-authenticated operators and CI/CD pipelines simultaneously, but workload pods appear healthy — how do you diagnose and resolve this?
+
+**Diagnosis approach:**
+
+1. **Identify the source**: Check CloudWatch EKS control plane audit logs filtered on `verb=*` and `responseStatus.code=429` — look for which `userAgent` or `username` is generating the flood; a runaway CI/CD pipeline, a misconfigured controller, or a `kubectl` script loop is the typical culprit.
+2. **API Priority and Fairness (APF)**: In EKS 1.20+, APF replaces the old `--max-requests-inflight` flags. Query `kubectl get flowschemas` and `kubectl get prioritylevelconfigurations` to see which priority bucket is saturated; `kubectl get --raw /metrics | grep apiserver_flowcontrol` gives per-queue depth and throttle rates.
+3. **Isolate the offending principal**: If a single service account or IAM role is responsible, immediately revoke or rate-limit it at the IAM policy level (add a condition restricting calls per second) while the root cause is fixed.
+4. **Control plane metrics**: In CloudWatch Container Insights, check `apiserver_request_total` by verb and resource — look for LIST calls on large resource types (Pods, Endpoints, ConfigMaps) indicating missing watch/cache usage.
+
+**Resolution and prevention:**
+
+- Fix the offending client: replace `list` polling with `watch` streams; use `informers` in custom controllers rather than raw REST calls.
+- Create a dedicated `FlowSchema` and `PriorityLevelConfiguration` for CI/CD service accounts with an appropriate concurrency share and queuing limit so they cannot starve operators.
+- Implement per-team kubeconfig access via distinct IAM roles so throttling attribution is unambiguous in audit logs.
+- Add a CloudWatch Alarm on `429` rate thresholds with an SNS page before the cluster becomes fully operator-inaccessible.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes multi-cluster service discovery and traffic routing — ensuring applications can reliably reach services across cluster boundaries without hardcoding endpoints?
+
+**Key points an interviewer wants to hear:**
+
+- **AWS Cloud Map + ExternalDNS**: Register services into Cloud Map namespaces and use ExternalDNS to sync Kubernetes Service/Ingress objects automatically; consuming clusters resolve cross-cluster services via Route 53 private hosted zones, keeping DNS as the single source of truth.
+- **Submariner or Cilium Cluster Mesh**: For pod-to-pod routable overlay networking across clusters, Submariner establishes IPSec tunnels between VPCs and federates `ServiceImport`/`ServiceExport` objects via the MCS (Multi-Cluster Services) API; Cilium Cluster Mesh does the same at the eBPF layer with lower overhead.
+- **MCS API (KEP-1645)**: Adopt the `ServiceExport` / `ServiceImport` model as the Kubernetes-native abstraction; this decouples the implementation (Submariner, Cilium, or a service mesh) from the application and avoids proprietary lock-in.
+- **Service mesh federation**: Istio's `ServiceEntry` with `MESH_INTERNAL` locality or AWS App Mesh virtual nodes can bridge clusters by pointing to NLB endpoints; combined with mTLS, this gives encrypted, authenticated cross-cluster traffic.
+- **Latency and locality awareness**: Tag services with AWS region/AZ topology labels and configure weighted routing or failover policies in Route 53 or the mesh control plane so cross-cluster calls prefer the local cluster unless a failure threshold is crossed.
+- **Governance**: Require teams to declare exports via GitOps (Argo CD ApplicationSet); a Kyverno policy denies `ServiceExport` objects that lack owner and SLA annotations, ensuring the cross-cluster service catalog remains auditable.
+- **Health and observability**: Instrument cross-cluster calls with Prometheus `histogram` metrics at the mesh layer and create dashboards that break down p99 latency and error rate by source/destination cluster pair.
+
+---
+
+### Q: Behavioral — Your organization's platform team is asked to evaluate whether to consolidate workloads from six small, underutilized EKS clusters (one per team) into two larger shared clusters — how do you lead that evaluation and what is your recommendation framework?
+
+**Key points an interviewer wants to hear:**
+
+- **Structured data gathering first**: Collect 90-day utilization data (CPU/memory request vs. actual, node count, peak vs. average) per cluster using CloudWatch Container Insights and Kubecost; quantify the waste — often 50–60% of node capacity sits idle in team-siloed clusters.
+- **Isolation requirements analysis**: Interview each team on compliance posture (PCI, HIPAA), blast-radius tolerance, release cadence, and network segmentation needs; teams with hard regulatory boundaries or incompatible upgrade schedules are strong candidates to remain isolated.
+- **Multi-tenancy cost-benefit**: Model the shared cluster savings (fewer control planes at ~$0.10/hr each, better bin-packing, shared add-on overhead) against the engineering investment in namespace isolation, RBAC, NetworkPolicy, and admission control hardening needed to safely share.
+- **Risk framing**: Present the "noisy neighbor," "shared fate upgrade," and "incident blast radius" risks explicitly to stakeholders — a single misconfigured workload or a failed addon rollout can affect all tenants; not just one.
+- **Hybrid recommendation**: Typically the right answer is neither extreme — consolidate low-risk, non-regulated dev/staging workloads onto one shared cluster with strong multi-tenancy controls, while keeping production clusters team-grouped or workload-grouped by criticality tier.
+- **Migration path**: If consolidating, sequence migrations by risk (lowest first), use Kyverno/OPA policies to enforce tenant isolation from day one, and instrument per-namespace cost dashboards (Kubecost namespaces) so each team retains cost accountability visibility.
+- **Decision log**: Document the recommendation as an Architecture Decision Record (ADR) with explicit constraints, assumptions, and revisit triggers (e.g., "re-evaluate if any team exceeds 30% of shared cluster capacity"), ensuring the decision is durable and revisitable.

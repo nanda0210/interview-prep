@@ -1507,3 +1507,21 @@ _Committed & pushed: yes_
 - How do you safely rotate TLS certificates referenced by a Gateway listener's `certificateRefs`, and what are the risks of naive Secret replacement?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-08 03:59:45
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8368 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes persistent volume lifecycle — ensuring storage provisioning, reclaim policies, and cross-AZ attachment behavior do not cause data loss or availability incidents at scale?
+- A production EKS cluster's Kubernetes control plane suddenly begins returning `HTTP 429 Too Many Requests` errors to all kubeconfig-authenticated operators and CI/CD pipelines simultaneously, but workload pods appear healthy — how do you diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes multi-cluster service discovery and traffic routing — ensuring applications can reliably reach services across cluster boundaries without hardcoding endpoints?
+- Behavioral — Your organization's platform team is asked to evaluate whether to consolidate workloads from six small, underutilized EKS clusters (one per team) into two larger shared clusters — how do you lead that evaluation and what is your recommendation framework?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (5488 chars)
+- How does Gateway API's `HTTPRoute` interact with Kubernetes `EndpointSlices` versus `Endpoints`, and what are the operational implications when a cluster still uses the legacy `Endpoints` API?
+- What is the difference between Gateway API's `TCPRoute` and `TLSRoute`, and when would you choose one over the other for a non-HTTP workload?
+- A platform team wants to migrate dozens of Ingress resources to HTTPRoute without causing downtime. What is your migration strategy, and what failure modes must you plan for?
+- How do you reason about Gateway API resource ownership and GitOps workflows when infrastructure teams manage `Gateway` objects and application teams manage `HTTPRoute` objects in separate repositories?
+
+_Committed & pushed: yes_
