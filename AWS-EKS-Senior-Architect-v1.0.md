@@ -7852,3 +7852,61 @@ This is a platform engineering maturity and organizational change problem as muc
 - **Hybrid recommendation**: Typically the right answer is neither extreme — consolidate low-risk, non-regulated dev/staging workloads onto one shared cluster with strong multi-tenancy controls, while keeping production clusters team-grouped or workload-grouped by criticality tier.
 - **Migration path**: If consolidating, sequence migrations by risk (lowest first), use Kyverno/OPA policies to enforce tenant isolation from day one, and instrument per-namespace cost dashboards (Kubecost namespaces) so each team retains cost accountability visibility.
 - **Decision log**: Document the recommendation as an Architecture Decision Record (ADR) with explicit constraints, assumptions, and revisit triggers (e.g., "re-evaluate if any team exceeds 30% of shared cluster capacity"), ensuring the decision is durable and revisitable.
+
+
+---
+
+## 🗓️ Added 2026-12-09 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-09 01:09 -->
+
+### Q: A production EKS cluster's nodes are cycling through `Ready` → `NotReady` → `Ready` repeatedly, but control plane metrics look healthy and no application alerts have fired yet. How do you systematically diagnose and resolve this?
+
+**Key points an interviewer wants to hear:**
+
+- **Isolate the scope first**: determine whether the flap is on a single node, a node group, or cluster-wide, and correlate timing with Karpenter/ASG lifecycle events, instance replacements, or spot interruptions via CloudTrail and EC2 instance metadata.
+- **Check kubelet health**: SSH into a flapping node (or use SSM Session Manager) and inspect `journalctl -u kubelet --since "10 minutes ago"` for PLEG (Pod Lifecycle Event Generator) errors, cgroup driver mismatches, or lease renewal failures that cause the node controller to mark the node `NotReady`.
+- **Examine node lease objects**: `kubectl get lease -n kube-node-lease <node>` — a node that cannot renew its lease within `node-monitor-grace-period` (default 40 s) transitions to `NotReady`; this often indicates kubelet → API server network disruption, not a true node failure.
+- **VPC/ENI layer**: intermittent `NotReady` on specific AZs can trace back to VPC endpoint throttling or security-group rule changes blocking kubelet-to-API-server traffic (port 443); verify with VPC Flow Logs.
+- **Resource pressure**: inspect `kubectl describe node` for `MemoryPressure`, `DiskPressure`, or `PIDPressure` conditions; a node under eviction pressure can temporarily lose readiness while the kubelet sheds pods.
+- **Resolution path**: patch the root cause (kubelet configuration, instance type with insufficient inotify limits, network rule, or over-scheduled node), then add a CloudWatch alarm on the `node_status_condition` metric and a Karpenter disruption budget to prevent cascading replacement before diagnosis is complete.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes admission control at scale — ensuring every new webhook (ValidatingWebhookConfiguration / MutatingWebhookConfiguration) added by platform or product teams is itself safe, versioned, and cannot become a cluster availability single point of failure?
+
+**Key points an interviewer wants to hear:**
+
+- **Webhook registration governance**: require all webhook configurations to be deployed via GitOps (Flux/ArgoCD) with mandatory PR review; a Kyverno or OPA/Gatekeeper policy blocks any `ValidatingWebhookConfiguration` or `MutatingWebhookConfiguration` that lacks a `failurePolicy: Ignore` annotation unless explicitly exempted by the platform team.
+- **Fail-open vs. fail-closed decision matrix**: critical mutation webhooks (e.g., Istio sidecar injection, secrets injection) must justify `failurePolicy: Fail` in a documented risk register; all others default to `Ignore` to prevent a webhook outage from blocking all API traffic.
+- **Timeout and namespaceSelector hardening**: enforce a maximum `timeoutSeconds: 5` via policy and require every webhook to exclude `kube-system` and `kube-public` via `namespaceSelector` so control-plane components are never blocked.
+- **High-availability webhook deployments**: webhooks must be `Deployment` replicas ≥ 2, spread across AZs with PDBs, and backed by a Kubernetes `Service` (not an external endpoint) to benefit from load balancing.
+- **Canary rollout and testing**: use `objectSelector` or `namespaceSelector` to roll out new webhooks to a staging namespace first; run synthetic admission tests (e.g., `kubectl apply --dry-run=server`) in CI before promoting.
+- **Observability**: instrument webhook latency and rejection rates via API server audit logs and Prometheus `apiserver_admission_webhook_*` metrics; alert on p99 latency > 3 s or error rate > 1% to catch degrading webhooks before they impact availability.
+
+---
+
+### Q: Behavioral — Your organization runs a regulated EKS workload that must achieve a 4-hour RTO and 1-hour RPO for a full cluster loss in a single AWS region. The business asks you to design and validate this. Walk me through how you approached it.
+
+**Key points an interviewer wants to hear:**
+
+- **Started with a threat model**: defined "full cluster loss" scenarios — accidental deletion, region-impacting event, catastrophic misconfiguration — and mapped each to a recovery path before touching tooling.
+- **Control-plane recovery**: EKS managed control plane is regional and AWS-managed, so cluster recreation (via Terraform/CDK stored in a separate AWS account) is the primary recovery action; measured recreation time empirically at ~8–12 minutes.
+- **Data plane recovery automation**: stored all cluster manifests, Helm values, and Kustomize overlays in a Git repository in a separate region; Flux bootstrap from a fresh cluster can restore all platform components in < 30 minutes.
+- **Stateful data**: EBS volumes are snapshotted every 15 minutes via AWS Backup with cross-region copy to meet 1-hour RPO; EFS with replication to a secondary region for shared persistent data.
+- **Secrets and configuration**: AWS Secrets Manager and Parameter Store values are replicated cross-region; IRSA OIDC provider is recreated as part of the Terraform cluster module.
+- **Game-day validation**: ran a quarterly chaos exercise — deleted the production cluster in a staging environment that mirrored prod — and timed each recovery step, finding that manual DNS cutover was the longest step, which we automated via Route 53 health checks and weighted routing, bringing total RTO to under 2.5 hours.
+- **Documentation artifact**: produced a runbook with explicit CLI commands and ownership assignments; RTO/RPO results were submitted to the compliance audit as evidence.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes container resource rightsizing at scale — ensuring teams don't chronically over-provision requests while also preventing under-provisioning that causes OOMKills and throttling?
+
+**Key points an interviewer wants to hear:**
+
+- **Baseline observability**: deploy VPA in `Off` or `Recommendation` mode cluster-wide so every Deployment, StatefulSet, and DaemonSet receives `LowerBound`, `Target`, and `UpperBound` recommendations without automatic mutation; expose these via a Grafana dashboard per namespace.
+- **Mandatory LimitRange and ResourceQuota**: apply namespace-scoped `LimitRange` objects via a Kyverno `ClusterPolicy` at namespace creation time, enforcing minimum/maximum CPU and memory per container and a `defaultRequest`/`defaultLimit` to catch workloads with no resource spec at all.
+- **Chargeback-driven accountability**: surface per-workload cost and waste metrics (actual vs. requested) using Kubecost or OpenCost; send weekly Slack digests to team channels showing top 5 most over-provisioned deployments, creating social pressure without mandating immediate changes.
+- **OOMKill and throttling alerts**: alert on `container_oom_events_total > 0` and CPU throttling ratio `container_cpu_cfs_throttled_seconds_total / container_cpu_cfs_periods_total > 0.25` for sustained periods; these trigger a "resource review" workflow where the team must update requests within two sprints.
+- **Progressive automation**: for stateless Deployment workloads with stable traffic patterns, enable VPA `Auto` mode in a lower environment and promote recommendations to production via a GitOps PR automatically generated by a custom controller that respects a minimum 7-day recommendation stability window.
+- **Guard rails against under-provisioning**: policy blocks any container with `requests.memory < 32Mi` or `requests.cpu < 10m` to prevent gaming the system; QoS class `Guaranteed` is required for all latency-sensitive workloads and enforced via admission policy.

@@ -3202,3 +3202,41 @@ The safest approach is a parallel-stack migration: deploy Gateway API alongside 
 ### Q: How do you reason about Gateway API resource ownership and GitOps workflows when infrastructure teams manage `Gateway` objects and application teams manage `HTTPRoute` objects in separate repositories?
 
 The Gateway API's layered ownership model maps naturally to GitOps: cluster-ops owns `GatewayClass` and `Gateway` in an infra repo; each application team owns their `HTTPRoute` (and optionally `ReferenceGrant`) in their app repo. The key operational discipline is decoupling: `HTTPRoute` references a `Gateway` by name/namespace but the Gateway team never needs to merge app PRs. Use `AllowedRoutes` with `namespaceSelector` labels so the Gateway automatically accepts routes from approved namespaces; onboarding a new team is a label addition, not a Gateway change. Failure modes in GitOps: drift detection tools (Flux, Argo CD) may flag `HTTPRoute` status fields as out-of-sync if the tool doesn't understand that status is controller-written, not GitOps-managed — configure health checks to ignore `.status` subresources. Circular dependency risk: an `HTTPRoute` in repo A references a `Secret` via `ReferenceGrant` in repo B; if B deploys after A, routes will temporarily show `BackendNotFound`. Solve with deployment ordering (sync waves in Argo CD) or by making `ReferenceGrant` part of the infra repo. Audit trails are cleaner than with Ingress annotations because each team's blast radius is scoped to their own namespace and repo.
+
+
+---
+
+## 🗓️ Added 2026-12-09 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-09 01:09 -->
+
+### Q: How does Gateway API's `HTTPRoute` `filters` field interact with backend `weight` during traffic splitting, and what happens to filter execution when a request is routed to a specific weighted backend?
+
+Filters defined at the **route level** (under `spec.rules[].filters`) execute once before backend selection occurs, while filters defined at the **backend level** (under `spec.rules[].backendRefs[].filters`) execute only for the specific backend that wins the weighted selection. This distinction matters significantly for mutations: a route-level `RequestHeaderModifier` affects all backends uniformly, whereas a backend-level one lets you inject differentiated headers—useful for canary builds that need a `X-Canary: true` header. A common mistake is placing a `RequestRedirect` filter at the backend level; most implementations treat this as invalid because a redirect terminates routing before a backend is selected, and conformant implementations should reject or ignore it. During weighted splitting, the implementation performs a probabilistic selection across backend weights first, then executes that backend's filters; the two-stage model means order of operations in your YAML is not purely top-down. When debugging unexpected header values, always check whether a filter is route-scoped or backend-scoped—implementations vary on how they surface this in status conditions. The conformance tests cover route-level filters well but backend-level filter coverage is thinner, so test your specific implementation.
+
+---
+
+### Q: A team notices that their Gateway's backing LoadBalancer Service IP changes after a Terraform plan is applied, causing a brief DNS gap. How do you architect Gateway API resources to make external IP assignment stable and predictable?
+
+The root cause is typically that the `Gateway` resource is being destroyed and recreated (rather than updated in place) because a field the controller considers immutable changed, forcing the cloud provider to provision a new load balancer. The first mitigation is to **decouple the LoadBalancer lifecycle from the Gateway spec**: use `infrastructure.parametersRef` or a provider-specific annotation to pin the load balancer to a pre-allocated static IP (e.g., `cloud.google.com/load-balancer-ip` on GKE, or an AWS EIP allocation). Second, treat the `Gateway` resource as long-lived infrastructure managed by a separate Terraform workspace or Helm release, and forbid in-place recreation via policy (OPA/Kyverno can block `DELETE` on `Gateway` resources outside a break-glass process). Third, use a low TTL on the DNS record pointing to the Gateway IP combined with a health check so that if an IP does change, propagation is fast. For multi-region setups, front the Gateways with a global anycast layer (AWS Global Accelerator, GCP Global LB) that absorbs regional IP churn. Finally, monitor the `Gateway` status `addresses` field in your alerting pipeline—a change in that field should trigger an immediate page, not just a log entry.
+
+---
+
+### Q: What is the purpose of Gateway API's `infrastructure.annotations` and `infrastructure.labels` fields on a `Gateway`, and what are the security risks of allowing tenants to set arbitrary values there?
+
+`infrastructure.annotations` and `infrastructure.labels` on a `Gateway` are passed through by the controller to the underlying cloud or infrastructure resources it provisions—typically the backing `Service`, load balancer, or node port object. This allows platform teams to attach cloud-provider-specific behavior (e.g., AWS NLB scheme annotations, GCP backend service labels for billing attribution) without embedding cloud-specific logic into the `GatewayClass` parameters. The security risk is significant in multi-tenant contexts: if tenants can write arbitrary annotations, they can inject values like `service.beta.kubernetes.io/aws-load-balancer-internal: "false"` to force a public endpoint on a previously internal Gateway, or set labels that match a `NetworkPolicy` selector they should not control. Mitigation strategies include:
+- **Admission webhooks** (Kyverno `validate` or OPA) that allowlist permissible annotation keys and reject unknown ones.
+- Making `Gateway` resources platform-team-owned only; tenants interact solely with `HTTPRoute`.
+- Using `GatewayClass` `parametersRef` to centralize cloud-specific configuration so tenants never need to touch `infrastructure.*` at all.
+Audit any `RoleBinding` that grants `patch` or `update` on `Gateway` resources—this is effectively infrastructure-level access and should not be tenant-scoped.
+
+---
+
+### Q: Describe how you would diagnose and resolve a situation where an `HTTPRoute` is `Accepted` by the Gateway but specific path matches silently return 404 for only a subset of paths.
+
+Start by isolating whether the 404 originates from the **Gateway/proxy layer** or from the **backend**: check response headers for a server signature (e.g., `server: envoy` versus your app framework) and look for `x-envoy-upstream-service-time` being absent, which indicates the proxy itself returned the 404. Next, `kubectl get httproute -o yaml` and inspect `status.parents[].conditions`—look for `PartiallyInvalid` or `ResolvedRefs: False` conditions that may only affect specific rules, not the whole route. Common root causes include:
+- **Path match conflict**: a more-specific route in another namespace winning precedence and returning 404 from its backend.
+- **Trailing-slash mismatch**: `PathPrefix: /api` matches `/api/foo` but not `/api` itself without a trailing slash on some implementations.
+- **`URLRewrite` stripping the path prefix incorrectly**, causing the backend to receive `/` instead of `/v2/resource`.
+- **Weight set to 0** on one `backendRef` while another has 100, causing all traffic to go to a single backend that doesn't serve those paths.
+Use `kubectl exec` to send `curl` requests directly to the backend Pod bypassing the Gateway to confirm the backend serves the path, then use the implementation's debug API (e.g., Envoy's `/config_dump` endpoint or `envoy-gateway` control plane logs) to inspect the generated virtual host and route table. Resolve by correcting the conflicting route's specificity, fixing the rewrite filter, or adjusting weights—and add conformance integration tests that assert 200 on each path before promoting to production.

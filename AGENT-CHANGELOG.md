@@ -1525,3 +1525,21 @@ _Committed & pushed: yes_
 - How do you reason about Gateway API resource ownership and GitOps workflows when infrastructure teams manage `Gateway` objects and application teams manage `HTTPRoute` objects in separate repositories?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-09 01:09:40
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (7870 chars)
+- A production EKS cluster's nodes are cycling through `Ready` → `NotReady` → `Ready` repeatedly, but control plane metrics look healthy and no application alerts have fired yet. How do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes admission control at scale — ensuring every new webhook (ValidatingWebhookConfiguration / MutatingWebhookConfiguration) added by platform or product teams is itself safe, versioned, and cannot become a cluster availability single point of failure?
+- Behavioral — Your organization runs a regulated EKS workload that must achieve a 4-hour RTO and 1-hour RPO for a full cluster loss in a single AWS region. The business asks you to design and validate this. Walk me through how you approached it.
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes container resource rightsizing at scale — ensuring teams don't chronically over-provision requests while also preventing under-provisioning that causes OOMKills and throttling?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (6458 chars)
+- How does Gateway API's `HTTPRoute` `filters` field interact with backend `weight` during traffic splitting, and what happens to filter execution when a request is routed to a specific weighted backend?
+- A team notices that their Gateway's backing LoadBalancer Service IP changes after a Terraform plan is applied, causing a brief DNS gap. How do you architect Gateway API resources to make external IP assignment stable and predictable?
+- What is the purpose of Gateway API's `infrastructure.annotations` and `infrastructure.labels` fields on a `Gateway`, and what are the security risks of allowing tenants to set arbitrary values there?
+- Describe how you would diagnose and resolve a situation where an `HTTPRoute` is `Accepted` by the Gateway but specific path matches silently return 404 for only a subset of paths.
+
+_Committed & pushed: yes_
