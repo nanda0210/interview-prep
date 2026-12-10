@@ -1543,3 +1543,21 @@ _Committed & pushed: yes_
 - Describe how you would diagnose and resolve a situation where an `HTTPRoute` is `Accepted` by the Gateway but specific path matches silently return 404 for only a subset of paths.
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-10 05:28:42
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8136 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes multi-tenancy network isolation — ensuring that tenant namespaces cannot reach each other's services, control plane components, or the node metadata endpoint?
+- A production EKS cluster's pods using the AWS EFS CSI Driver are intermittently failing to mount volumes, with `mount.nfs: Connection timed out` errors appearing only on nodes in a specific Availability Zone. How do you diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes pod identity credential scoping — ensuring that workloads receive the minimum necessary AWS permissions, that credentials cannot be exfiltrated across workload boundaries, and that the strategy scales across hundreds of services?
+- Behavioral — Your organization's platform team is asked to build a self-service EKS onboarding experience for 80 development teams, reducing the time from "team requests a namespace" to "team is deploying workloads" from two weeks to under one hour. How do you approach this?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (6423 chars)
+- How does Gateway API's `HTTPRoute` behave when a backend `Service` is deleted and later recreated, and what are the operational risks during the window of unavailability?
+- What is the difference between attaching a policy via `targetRef` to a `Gateway` versus to an `HTTPRoute`, and how do you reason about policy scope and precedence conflicts in a multi-tenant cluster?
+- A team reports that canary traffic weights (e.g., 95/5 split between stable and canary backends) are not respected under low request volumes—the actual split is highly variable. What are the root causes and how do you address them?
+- How do you approach capacity planning and resource limits for the Gateway control plane (the controller/operator) and data plane (the proxy pods) separately, and what signals indicate each is saturating?
+
+_Committed & pushed: yes_

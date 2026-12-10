@@ -3240,3 +3240,65 @@ Start by isolating whether the 404 originates from the **Gateway/proxy layer** o
 - **`URLRewrite` stripping the path prefix incorrectly**, causing the backend to receive `/` instead of `/v2/resource`.
 - **Weight set to 0** on one `backendRef` while another has 100, causing all traffic to go to a single backend that doesn't serve those paths.
 Use `kubectl exec` to send `curl` requests directly to the backend Pod bypassing the Gateway to confirm the backend serves the path, then use the implementation's debug API (e.g., Envoy's `/config_dump` endpoint or `envoy-gateway` control plane logs) to inspect the generated virtual host and route table. Resolve by correcting the conflicting route's specificity, fixing the rewrite filter, or adjusting weights—and add conformance integration tests that assert 200 on each path before promoting to production.
+
+
+---
+
+## 🗓️ Added 2026-12-10 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-10 05:28 -->
+
+### Q: How does Gateway API's `HTTPRoute` behave when a backend `Service` is deleted and later recreated, and what are the operational risks during the window of unavailability?
+
+When a referenced `Service` is deleted, a conformant implementation must stop forwarding traffic to it immediately; the `HTTPRoute` status will reflect a `ResolvedRefs` condition of `False` with reason `BackendNotFound`. Traffic routed to that backend returns 503 (or the implementation's configured error code) until the `Service` is recreated and the controller reconciles. Key operational risks include:
+
+- **Split-weight amplification**: If the route splits traffic 50/50 and one backend disappears, some implementations redistribute weight to remaining backends while others continue sending 503s for the missing share—behavior varies by implementation, so you must validate it.
+- **Status lag**: The `ResolvedRefs` condition may not update instantly; short-lived `Service` churn (e.g., during a Helm rollback) can cause a brief window where the controller hasn't reconciled and traffic still attempts to reach the missing endpoints.
+- **Recreation race**: If the `Service` is recreated with a different `ClusterIP` (non-headless), implementations that cache the old IP may need a full reconcile cycle before traffic resumes.
+- **Mitigation**: Use `PodDisruptionBudgets`, pre-create `Service` objects before `Deployment` teardown, and monitor `httproute` status conditions in CI/CD pipelines to gate deployments.
+
+---
+
+### Q: What is the difference between attaching a policy via `targetRef` to a `Gateway` versus to an `HTTPRoute`, and how do you reason about policy scope and precedence conflicts in a multi-tenant cluster?
+
+Attaching a `Policy` (e.g., `BackendTLSPolicy`, vendor timeout policy) to a `Gateway` expresses intent that the policy applies to all traffic flowing through that gateway, acting as a cluster- or infrastructure-scoped default. Attaching to an `HTTPRoute` scopes the policy to routes owned by an application team, enabling per-route customization. The Gateway API specification defines a **hierarchy**: more-specific attachments (Route-level) should override less-specific ones (Gateway-level), but this is **implementation-defined**—not all controllers implement merging or override semantics consistently. Operational risks:
+
+- **Silent wins**: An infrastructure team applies a 30 s timeout at the `Gateway`; a tenant applies 10 s at their `HTTPRoute`. If the implementation picks the Gateway policy, the tenant's tighter SLO is silently ignored with no status feedback.
+- **Conflict detection**: Look for `PolicyAffected` or `Conflicted` conditions on the policy objects; not all implementations surface these.
+- **Defense**: Document the precedence rules of your chosen implementation, enforce only one attachment point per policy type per route in OPA/Kyverno, and require platform team sign-off on Gateway-level policies.
+- **Future standardization**: The `MergeType` and hierarchy semantics are actively evolving in the Gateway API spec; pin to a known-conformant implementation version and test on upgrade.
+
+---
+
+### Q: A team reports that canary traffic weights (e.g., 95/5 split between stable and canary backends) are not respected under low request volumes—the actual split is highly variable. What are the root causes and how do you address them?
+
+Weight-based splitting in `HTTPRoute` is implemented per-connection or per-request depending on the proxy; for low-volume traffic (e.g., 20 req/min), statistical variance dominates regardless of algorithm. Specific root causes:
+
+1. **Connection-level load balancing**: Some implementations balance per TCP connection (keepalive pooling), not per HTTP request. A single long-lived connection pinned to the canary backend skews the ratio.
+2. **Small integer rounding**: Weights of 95/5 with small concurrency may round to 20/1 in bucket allocation, introducing drift.
+3. **Health-check side effects**: Active health probes count as requests in some implementations, inflating the canary's apparent share.
+4. **Mitigation strategies**:
+   - Switch to implementations that support per-request (L7) balancing explicitly (e.g., Envoy-based, which uses a weighted round-robin per stream).
+   - Increase synthetic load in staging to validate split accuracy at scale before production.
+   - Use `RequestMirror` for 0-weight shadowing instead of live splitting when canary traffic is meant only for observability.
+   - Instrument by emitting backend labels in access logs and computing rolling averages over ≥500 requests before concluding the split is broken.
+
+---
+
+### Q: How do you approach capacity planning and resource limits for the Gateway control plane (the controller/operator) and data plane (the proxy pods) separately, and what signals indicate each is saturating?
+
+The **control plane** (the controller reconciling Gateway API objects) and **data plane** (the envoy/nginx/etc. pods forwarding traffic) have distinct saturation signals and scaling axes.
+
+**Control plane saturation signals**:
+- Increasing `controller_reconcile_duration_seconds` latency or queue depth in controller metrics.
+- Rising time between an `HTTPRoute` creation and its `Accepted` condition becoming `True` (measure via status watch).
+- OOMKilled controller pods when managing thousands of routes or large TLS secret sets.
+- **Remediation**: Increase controller memory, shard by `GatewayClass` across multiple controller instances, or reduce reconcile frequency with rate limiting flags.
+
+**Data plane saturation signals**:
+- Proxy CPU throttling (CFS throttle ratio > 5%), indicating request processing is CPU-bound.
+- `upstream_rq_pending_overflow` (Envoy) or equivalent—connection queue exhaustion causing 503s.
+- P99 latency inflation without backend latency change (proxy queuing).
+- **Remediation**: Horizontal scale via `HPA` on the Gateway proxy `Deployment`, tune worker thread counts, and right-size connection pool parameters.
+
+**Key design principle**: Keep control plane and data plane resource quotas in separate `ResourceQuota`/`LimitRange` namespaces; a control plane OOM should never starve proxy pods of resources. Use VPA in recommendation mode on both independently, and load-test at 2× expected peak to establish the saturation knee before production launch.
