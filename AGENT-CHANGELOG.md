@@ -1561,3 +1561,21 @@ _Committed & pushed: yes_
 - How do you approach capacity planning and resource limits for the Gateway control plane (the controller/operator) and data plane (the proxy pods) separately, and what signals indicate each is saturating?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-11 07:27:50
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (7764 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes DNS scalability and CoreDNS reliability at scale — ensuring resolution latency stays low, ndots misconfiguration is prevented, and CoreDNS does not become a single point of failure?
+- A production EKS cluster's pods are intermittently receiving `context deadline exceeded` errors when calling other in-cluster services, but HTTP success rates and pod CPU/memory appear normal. How do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes multi-cluster GitOps delivery — ensuring application teams can promote changes across clusters safely, with drift detection, rollback capability, and auditability?
+- Behavioral — Your organization's platform team is asked to design an SLA for the shared EKS platform itself (not individual workloads), and present it to executive stakeholders. How do you approach defining, measuring, and communicating platform SLIs, SLOs, and error budgets?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (5665 chars)
+- How does Gateway API's `HTTPRoute` behave when multiple `parentRefs` point to listeners on the same `Gateway` but different ports, and what are the operational implications of attaching a single route to several listeners simultaneously?
+- What is the difference between Gateway API's "Standard" and "Experimental" release channels, and how should a platform team decide which channel to adopt for production workloads?
+- A team reports that an `HTTPRoute` correctly serves traffic, but after adding a `ResponseHeaderModifier` filter to inject a `Strict-Transport-Security` header, some clients still do not receive the header. How do you systematically diagnose this?
+- How do you reason about and handle the "split-brain" condition in Gateway API where the Gateway controller and the data plane (e.g., Envoy) have diverged—the control plane reports a route as programmed, but the data plane still serves stale configuration?
+
+_Committed & pushed: yes_

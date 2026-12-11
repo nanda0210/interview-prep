@@ -7974,3 +7974,74 @@ I'd frame this as a product problem, not an infrastructure problem — the two-w
 **Automated validation gate:** After provisioning, a canary Job deploys into the new namespace and asserts networking, IAM, and image pull work correctly before the team is notified — this catches misconfiguration before the team wastes time debugging.
 
 **Feedback loop:** I'd instrument time-to-first-deployment as a platform SLO and review it monthly, iterating on
+
+
+---
+
+## 🗓️ Added 2026-12-11 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-11 07:27 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes DNS scalability and CoreDNS reliability at scale — ensuring resolution latency stays low, ndots misconfiguration is prevented, and CoreDNS does not become a single point of failure?
+
+**Model Answer:**
+
+- **CoreDNS horizontal scaling**: Deploy CoreDNS with an HPA or Cluster Proportional Autoscaler (CPA) tied to node/pod count; target 2+ replicas spread across AZs via `topologySpreadConstraints`.
+- **NodeLocal DNSCache**: Deploy the NodeLocal DNSCache DaemonSet so kubelet-local DNS queries are answered from a per-node cache, eliminating cross-node CoreDNS traffic for most lookups and dramatically cutting p99 latency.
+- **ndots hygiene**: Enforce `dnsConfig.options: [{name: ndots, value: "2"}]` via a MutatingAdmissionWebhook for most workloads; the default `ndots: 5` causes up to 10 redundant search-path queries per external resolution.
+- **Custom CoreDNS Corefile tuning**: Enable `autopath` with `@kubernetes` for in-cluster workloads, add `cache 30`, and use `forward . 8.8.8.8` with `prefer_udp` for external queries; pin CoreDNS resources with Guaranteed QoS.
+- **PodDisruptionBudget**: Set `minAvailable: 1` (or `maxUnavailable: 1` for larger fleets) so node drains never eliminate all CoreDNS pods simultaneously.
+- **Observability**: Expose CoreDNS Prometheus metrics (`errors`, `request_duration_seconds`, `cache_hits_total`) to Grafana; alert on error rate >1% or p99 latency >200 ms.
+- **Admission enforcement**: OPA/Kyverno policy rejects pods that override `dnsPolicy: None` without an explicit approved annotation, preventing accidental DNS blackholes.
+
+---
+
+### Q: A production EKS cluster's pods are intermittently receiving `context deadline exceeded` errors when calling other in-cluster services, but HTTP success rates and pod CPU/memory appear normal. How do you systematically diagnose and resolve this?
+
+**Model Answer:**
+
+The symptom pattern — healthy resources but deadline errors — points to network-layer or DNS issues rather than application saturation.
+
+1. **Isolate the layer**: Confirm whether the deadline is at DNS resolution (check CoreDNS error metrics and `ndots` search expansion latency) or TCP/HTTP (use `kubectl exec` with `curl -v --max-time` to separate name resolution time from connection time).
+2. **Check conntrack table saturation**: On VPC CNI nodes, `conntrack -S` or CloudWatch `conntrack_allowance_exceeded` metric reveals whether the node's connection-tracking table is full — a common silent killer under high fan-out traffic.
+3. **Inspect kube-proxy / iptables rules**: Large numbers of Services cause iptables rule-chain traversal to become O(n); verify by counting rules (`iptables-save | wc -l`) and consider migrating kube-proxy to IPVS mode or switching to Cilium's eBPF-native service routing.
+4. **Review NLB/ALB idle timeout vs. client timeout**: If traffic transits a load balancer, mismatched idle timeouts cause mid-flight connections to be silently reset.
+5. **Check ENI-level throttling**: VPC CNI relies on EC2 `AssignPrivateIpAddresses` API; API throttling delays pod-to-pod connectivity during scale events.
+6. **NodeLocal DNSCache health**: If deployed, verify the `link-local` IP (`169.254.20.10`) is reachable from every node; a crashed DaemonSet pod on a node silently causes all DNS on that node to time out.
+7. **Resolution**: Apply fixes in order — upgrade conntrack limits via node user-data (`nf_conntrack_max`), migrate to IPVS, enable NodeLocal DNSCache, and enforce low `ndots`.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes multi-cluster GitOps delivery — ensuring application teams can promote changes across clusters safely, with drift detection, rollback capability, and auditability?
+
+**Model Answer:**
+
+- **Repository structure**: Use a "app-of-apps" or Helm umbrella pattern in a mono-repo per environment tier (dev → staging → prod), with cluster-specific overlays in Kustomize; each EKS cluster has a dedicated GitOps agent (Flux or Argo CD Application) scoped to its overlay path.
+- **Progressive promotion**: Automate promotion via CI pipeline gates — after a Flux/Argo CD sync is `Healthy` in staging and integration tests pass, a PR is auto-opened against the prod overlay; a human approval (or policy bot) merges it, triggering the next sync.
+- **Drift detection**: Both Argo CD (`OutOfSync` status) and Flux (`drift detection` reconciler) continuously compare live cluster state to Git; Prometheus alerts on `argocd_app_info{sync_status="OutOfSync"}` for >5 minutes; remediation policy is `SelfHeal=true` for infra, manual for stateful workloads.
+- **Rollback capability**: Because desired state is Git history, rollback is a `git revert` or branch fast-backward; for instant rollback, Argo CD `app rollback` command targets a previous sync revision without touching Git, then a reconciliation PR follows.
+- **Secret management**: Sealed Secrets or External Secrets Operator (ESO) keeps plaintext out of Git; ESO pulls from AWS Secrets Manager at sync time, ensuring secrets are versioned in Secrets Manager, not in Git.
+- **Auditability**: Git commit history + Argo CD/Flux sync event logs (shipped to CloudWatch) provide a full audit trail of who changed what and when, satisfying SOC 2 / ISO 27001 change-management controls.
+- **Multi-cluster Argo CD topology**: Run Argo CD in a dedicated "hub" management cluster with spoke kubeconfig Secrets for each workload EKS cluster; this avoids installing Argo CD in every cluster while maintaining blast-radius isolation.
+
+---
+
+### Q: Behavioral — Your organization's platform team is asked to design an SLA for the shared EKS platform itself (not individual workloads), and present it to executive stakeholders. How do you approach defining, measuring, and communicating platform SLIs, SLOs, and error budgets?
+
+**Model Answer:**
+
+**Situation framing**: Executives want confidence the platform is reliable; engineering teams need actionable targets. The challenge is that "EKS platform" is a composite of control plane, data plane, networking, and add-ons.
+
+**Defining SLIs**: I identify what matters to workload owners, not infrastructure engineers:
+- *Scheduling availability*: % of pod scheduling requests that succeed within 60 seconds (measured via `kube_pod_status_scheduled` latency histogram).
+- *API server availability*: % of non-5xx responses to in-cluster clients (from kube-apiserver request metrics).
+- *Node readiness ratio*: % of time the fleet has ≥95% nodes in `Ready` state.
+- *Add-on health*: CoreDNS, VPC CNI, and cluster autoscaler availability as composite metric.
+
+**Setting SLOs**: I anchor on business risk — a 99.9% monthly SLO for scheduling availability equates to ~43 minutes of budget; 99.5% for lower-priority clusters. I deliberately exclude AWS control-plane SLA gaps (EKS is 99.95% per AWS SLA) and document shared responsibility boundaries explicitly.
+
+**Error budgets**: Each SLO generates a monthly error budget tracked in a Grafana dashboard; when >50% is consumed, a "budget burn alert" fires and the team shifts from feature work to reliability work — this is socialized with engineering leadership as the policy.
+
+**Executive communication**: I present a one-page "Platform Reliability Report" monthly: SLO attainment, error budget remaining, top reliability investments, and upcoming risks. I avoid raw metric dumps and instead translate to business impact (e.g., "our 2-minute scheduling tail latency would have delayed 12 deployments last month").
+
+**Behavioral outcome**: This approach converted platform reliability from

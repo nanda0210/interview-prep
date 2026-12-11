@@ -3302,3 +3302,32 @@ The **control plane** (the controller reconciling Gateway API objects) and **dat
 - **Remediation**: Horizontal scale via `HPA` on the Gateway proxy `Deployment`, tune worker thread counts, and right-size connection pool parameters.
 
 **Key design principle**: Keep control plane and data plane resource quotas in separate `ResourceQuota`/`LimitRange` namespaces; a control plane OOM should never starve proxy pods of resources. Use VPA in recommendation mode on both independently, and load-test at 2× expected peak to establish the saturation knee before production launch.
+
+
+---
+
+## 🗓️ Added 2026-12-11 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-11 07:27 -->
+
+### Q: How does Gateway API's `HTTPRoute` behave when multiple `parentRefs` point to listeners on the same `Gateway` but different ports, and what are the operational implications of attaching a single route to several listeners simultaneously?
+
+A single `HTTPRoute` can reference multiple listeners via multiple `parentRefs` entries, each optionally specifying a `sectionName` or `port`. The implementation attaches the route independently to each listener, so traffic on port 80 and port 443 can both be served by the same route object. Status conditions are reported per `parentRef`, meaning a route can be `Accepted` on one listener and `NotAllowed` on another in the same status block. Operationally, this is powerful for HTTP→HTTPS redirect patterns (one route handles port 80 with a `RequestRedirect`, the same or a sibling route handles port 443), but it creates confusion when reviewers assume a single `Accepted` condition means all listeners are healthy. Teams should explicitly check `.status.parents` for every `parentRef` entry in CI or GitOps pipelines. A common pitfall is omitting `sectionName`, which causes the route to attach to all matching listeners, producing unexpected behavior when a new listener is added to the `Gateway` later.
+
+---
+
+### Q: What is the difference between Gateway API's "Standard" and "Experimental" release channels, and how should a platform team decide which channel to adopt for production workloads?
+
+Gateway API resources and fields are graduated through two channels: **Standard** (stable, included in the main CRD bundle, subject to strict compatibility guarantees) and **Experimental** (additional CRDs and fields that may change or be removed before promotion). Features like `sessionPersistence`, `BackendLBPolicy`, and `HTTPRoute` timeout extensions have lived in Experimental before graduating. For production, teams should restrict themselves to Standard channel resources unless a specific Experimental feature is required, and in that case they should pin the CRD version and have a rollback plan. Implementing an Experimental field that is later renamed or removed can cause silent drops—implementations ignore unknown fields, so the feature simply stops working after a CRD upgrade without an error. A pragmatic approach is to track the Gateway API changelog's "graduation" section and treat Experimental fields as feature flags that need explicit re-evaluation on every Gateway API minor release. Teams should also validate that their chosen implementation supports the Experimental feature, since conformance tests for Experimental features are optional.
+
+---
+
+### Q: A team reports that an `HTTPRoute` correctly serves traffic, but after adding a `ResponseHeaderModifier` filter to inject a `Strict-Transport-Security` header, some clients still do not receive the header. How do you systematically diagnose this?
+
+Start by confirming the filter is syntactically valid and the route status shows no `InvalidFilter` condition, since implementations that cannot process a filter may either drop it silently or reject the whole route depending on their conformance level. Use `curl -v` or a raw HTTP client directly against the Gateway's external IP (bypassing any CDN or intermediate proxy) to check whether the header appears at the wire level. If the header is absent at the Gateway but the route is `Accepted`, check whether the implementation applies `ResponseHeaderModifier` before or after any compression or response-streaming path, as some Envoy-based implementations flush headers before filter processing completes for streaming responses. If a CDN sits in front of the Gateway, it may strip or cache responses without the header. Also verify that the filter is on the correct route rule—`HTTPRoute` filters are per-rule, not per-route, so a route with multiple rules requires the filter on each relevant rule. Finally, check for conflicting `PolicyAttachment` resources (e.g., a `HTTPRouteFilter` or vendor extension) that may overwrite the header downstream.
+
+---
+
+### Q: How do you reason about and handle the "split-brain" condition in Gateway API where the Gateway controller and the data plane (e.g., Envoy) have diverged—the control plane reports a route as programmed, but the data plane still serves stale configuration?
+
+This divergence typically surfaces as `Programmed: True` on the `Gateway` and `ResolvedRefs: True` on the `HTTPRoute`, yet live traffic behaves according to old config. First, check the data-plane's own admin/debug endpoint (e.g., Envoy's `/config_dump` or `/clusters`) to compare the actual upstream clusters and route table against what the control plane intends. Causes include: a stalled xDS push (control plane queued but never ACKed by Envoy due to a network partition or version mismatch), an Envoy instance that failed to restart after a config error and is running with a cached static config, or a rolling update where new Pods got the new config but old Pods still serve traffic. Mitigation strategies include setting aggressive xDS NACK timeouts and surfacing them as `GatewayCondition` failures, monitoring the `envoy_control_plane_connected_state` and `envoy_control_plane_pending_requests` metrics, and implementing a readiness probe on data-plane Pods that validates xDS sync state before accepting traffic. Operationally, treat status conditions as "last known good control-plane view" rather than a guarantee of data-plane state, and add synthetic end-to-end probes (e.g., Blackbox Exporter hitting a canary path) as the authoritative health signal.
