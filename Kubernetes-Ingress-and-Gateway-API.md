@@ -3331,3 +3331,69 @@ Start by confirming the filter is syntactically valid and the route status shows
 ### Q: How do you reason about and handle the "split-brain" condition in Gateway API where the Gateway controller and the data plane (e.g., Envoy) have diverged—the control plane reports a route as programmed, but the data plane still serves stale configuration?
 
 This divergence typically surfaces as `Programmed: True` on the `Gateway` and `ResolvedRefs: True` on the `HTTPRoute`, yet live traffic behaves according to old config. First, check the data-plane's own admin/debug endpoint (e.g., Envoy's `/config_dump` or `/clusters`) to compare the actual upstream clusters and route table against what the control plane intends. Causes include: a stalled xDS push (control plane queued but never ACKed by Envoy due to a network partition or version mismatch), an Envoy instance that failed to restart after a config error and is running with a cached static config, or a rolling update where new Pods got the new config but old Pods still serve traffic. Mitigation strategies include setting aggressive xDS NACK timeouts and surfacing them as `GatewayCondition` failures, monitoring the `envoy_control_plane_connected_state` and `envoy_control_plane_pending_requests` metrics, and implementing a readiness probe on data-plane Pods that validates xDS sync state before accepting traffic. Operationally, treat status conditions as "last known good control-plane view" rather than a guarantee of data-plane state, and add synthetic end-to-end probes (e.g., Blackbox Exporter hitting a canary path) as the authoritative health signal.
+
+
+---
+
+## 🗓️ Added 2026-12-12 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-12 07:23 -->
+
+### Q: How does Gateway API's `HTTPRoute` handle query parameter matching, and what are the limitations and pitfalls compared to header-based routing?
+
+**Answer:**
+
+Gateway API's `HTTPRoute` supports `queryParams` match fields with `Exact` and `RegularExpression` (experimental) types, allowing routing decisions based on URL query parameters. Key points an interviewer wants to hear:
+
+- **Specification**: Each `queryParams` entry specifies a `name` and `value`; all entries in a match must be satisfied (AND semantics), and they are case-sensitive by default.
+- **No wildcard or prefix match**: Unlike headers, there is no `PathPrefix`-style query param match; teams needing fuzzy matching must use `RegularExpression` type if the implementation supports the experimental channel.
+- **Ordering and canonicalization risk**: Query parameter order in URLs is not guaranteed by HTTP specs; some implementations normalize before matching, others do not. Test implementation-specific behavior—a param appearing twice (e.g., `?a=1&a=2`) may match only the first or fail entirely.
+- **Caching interference**: CDNs and reverse proxies between the client and Gateway may strip, reorder, or encode query parameters, making query-based routing unreliable for external traffic; header-based routing is generally more stable.
+- **Security surface**: Routing on query parameters can expose the routing logic to manipulation by end users; header-based routing (with injected headers at the mesh or ingress level) is harder to spoof when properly secured.
+- **Conflict resolution**: Two routes with identical hostname/path but different `queryParams` matches are not considered conflicting by the spec; both can coexist, and specificity rules do not explicitly rank query params—implementations may differ on precedence, so test thoroughly.
+
+---
+
+### Q: A team reports that an `HTTPRoute` attached to a `Gateway` works in staging but `502 Bad Gateway` errors appear in production for the same manifest. How do you systematically diagnose this?
+
+**Answer:**
+
+A `502` from the Gateway means the data plane reached the backend but received an invalid response or a connection error—the route itself is accepted. Systematic diagnosis:
+
+1. **Check `HTTPRoute` and `Gateway` status conditions**: Confirm `ResolvedRefs` is `True` and all `backendRefs` resolve; a `502` with healthy status conditions points to data-plane connectivity, not config.
+2. **Verify backend reachability from the Gateway pod**: `kubectl exec` into a Gateway pod and `curl` the backend `ClusterIP:port` directly—this isolates whether NetworkPolicy, pod readiness, or service misconfiguration is the issue.
+3. **Compare environments**: Check if production backend `Service` port names, protocol annotations (`appProtocol`), or TLS settings differ from staging—a mismatch (e.g., backend expects HTTP/2 but Gateway sends HTTP/1.1) causes `502`.
+4. **BackendTLSPolicy**: If production uses `BackendTLSPolicy` for mTLS to backends and the backend certificate has rotated or the CA bundle reference is stale, the TLS handshake fails with a `502`.
+5. **Resource limits and timeouts**: Production backends under load may exceed Gateway-configured upstream timeouts; check `HTTPRoute` `timeouts.backendRequest` and Gateway access logs for upstream response time.
+6. **NetworkPolicy and security groups**: Production often has stricter NetworkPolicy; verify ingress rules on backend pods allow traffic from the Gateway pod's namespace/IP range.
+7. **Drain the signal from logs**: Enable Gateway access logs (implementation-specific) filtering on `502`s; the upstream error code field (e.g., `UC`, `UF` in Envoy) pinpoints connection reset vs. protocol error vs. timeout.
+
+---
+
+### Q: What is the purpose of `HTTPRoute` `parentRef.sectionName` versus attaching to the `Gateway` as a whole, and how does listener-level TLS mode interact with what an `HTTPRoute` can configure?
+
+**Answer:**
+
+`parentRef.sectionName` pins an `HTTPRoute` to a **specific named listener** on a `Gateway`, rather than matching any listener whose criteria the route satisfies. This matters because:
+
+- **Precision and security**: Without `sectionName`, the route may bind to multiple listeners (e.g., both port 80 and port 443), potentially exposing HTTP where only HTTPS was intended. Explicit `sectionName` makes the binding deterministic.
+- **Listener TLS mode constraints**: A listener with `tls.mode: Terminate` handles TLS itself and presents plain HTTP to `HTTPRoute` backends—`HTTPRoute` has no knowledge of the original TLS session. A listener with `tls.mode: Passthrough` **cannot** attach `HTTPRoute` at all; it requires `TLSRoute`. Attempting to attach an `HTTPRoute` to a `Passthrough` listener causes a `NotAllowed` status condition.
+- **Multiple listeners, same port**: A `Gateway` can have multiple listeners on the same port differentiated by `hostname` and TLS cert. Using `sectionName` lets a route bind to exactly the right listener (e.g., `api.example.com` with its own cert) without ambiguity.
+- **Status feedback**: When `sectionName` is specified, the `HTTPRoute` status `parents` array reports a condition per listener, making it easy to see which listener accepted or rejected the route and why.
+- **Operational best practice**: Always specify `sectionName` in production to avoid unintended listener binding when `Gateway` listeners are added or changed over time.
+
+---
+
+### Q: How would you design Gateway API resources for a platform that needs to support both internal (VPC-only) and external (internet-facing) traffic for the same application, and what are the security controls you would enforce?
+
+**Answer:**
+
+The standard pattern is **two separate `Gateway` objects** provisioned by two separate `GatewayClass` implementations (or the same implementation with different `parametersRef` infrastructure configs):
+
+- **External Gateway**: Backed by an internet-facing load balancer; listeners restricted to port 443 with valid public TLS certificates. `AllowedRoutes` scoped to a dedicated `external-routes` namespace label so only approved teams can attach routes.
+- **Internal Gateway**: Backed by an internal/private load balancer (VPC-only); separate `GatewayClass` or `parametersRef` that sets the cloud LB scheme to `internal`. `AllowedRoutes` scoped to `internal-routes` namespace label.
+- **HTTPRoute assignment**: Application teams create routes in their own namespaces with `parentRef` pointing to the appropriate `Gateway` and `sectionName`. `ReferenceGrant` is not needed if routes are in `AllowedRoutes`-matching namespaces.
+- **Policy separation**: Attach a stricter `HTTPRoute`-level rate limiting and WAF policy (via implementation-specific `PolicyAttachment`) only to the external Gateway paths; internal paths can be more permissive.
+- **NetworkPolicy enforcement**: Back internal Gateway pods with NetworkPolicy that denies traffic from outside the VPC CIDR, providing defense-in-depth even if a misconfigured route is accidentally attached to the wrong Gateway.
+- **GitOps segregation**: Store external and internal `Gateway` manifests in separate repos or Kustomize overlays with different approver RBAC, so a PR to expose an internal service externally requires explicit review.
+- **Audit and drift detection**: Use OPA/Gatekeeper or Kyverno policies to prevent `HTTPRoute` resources in non-approved namespaces from referencing the external `Gateway`, catching misconfiguration before it reaches production.

@@ -8045,3 +8045,61 @@ The symptom pattern — healthy resources but deadline errors — points to netw
 **Executive communication**: I present a one-page "Platform Reliability Report" monthly: SLO attainment, error budget remaining, top reliability investments, and upcoming risks. I avoid raw metric dumps and instead translate to business impact (e.g., "our 2-minute scheduling tail latency would have delayed 12 deployments last month").
 
 **Behavioral outcome**: This approach converted platform reliability from
+
+
+---
+
+## 🗓️ Added 2026-12-12 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-12 07:23 -->
+
+### Q: A production EKS cluster's pods are suddenly failing to pull images from Amazon ECR with `ImagePullBackOff`, but ECR repository policies and IAM permissions appear unchanged. How do you systematically diagnose and resolve this?
+
+**Key diagnostic steps and resolution approach:**
+
+- **Check node IAM role vs. IRSA:** Confirm whether pods rely on node instance profile or IRSA-attached service accounts for ECR auth; a recent node replacement with a misconfigured launch template can silently drop ECR permissions from the instance profile.
+- **ECR token expiration:** `docker-credential-ecr-login` tokens expire every 12 hours; if `kubelet` or the credential helper on the node is stale (e.g., after a long node uptime with cached credentials), re-authentication fails — force a node recycle or verify `ecr-credential-provider` is configured in the kubelet credential provider chain (EKS 1.27+).
+- **VPC endpoint availability:** If the cluster uses private networking, verify the `com.amazonaws.<region>.ecr.api` and `com.amazonaws.<region>.ecr.dkr` VPC interface endpoints are healthy and their security groups allow HTTPS from node subnets; a failed endpoint causes silent pull failures with no obvious IAM error.
+- **Cross-account / cross-region pulls:** If the image URI points to a different account or region, verify the ECR resource policy explicitly allows the pulling account's root or node role, since cross-account pulls require both IAM identity policy and ECR repository policy grants.
+- **DNS resolution for ECR:** Run `nslookup <account>.dkr.ecr.<region>.amazonaws.com` from a pod or node debug container; a CoreDNS or Route 53 resolver issue can manifest identically to an auth failure.
+- **Mitigation:** Deploy an image caching layer (e.g., `Spegel` or a pull-through cache ECR repository) so transient ECR auth failures don't cascade to `ImagePullBackOff` across the fleet.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes node-level security hardening at scale — ensuring CIS-compliant OS configuration, runtime threat detection, and minimal attack surface without impeding developer velocity?
+
+**Strategy pillars:**
+
+- **EKS-optimized AMI + Bottlerocket:** Default to Bottlerocket OS for new node groups; it ships with an immutable root filesystem, SELinux enforcing mode, and dm-verity, satisfying the majority of CIS Level 1 node controls out of the box with zero operator configuration.
+- **Custom AMI pipeline for AL2/AL2023:** Where Bottlerocket isn't viable, build golden AMIs via EC2 Image Builder with CIS Benchmark hardening scripts, automated CIS-CAT Pro scans as a pipeline gate, and SSM Agent pre-installed; tag AMI metadata with benchmark version and scan date for auditability.
+- **Karpenter `NodeClass` + `NodePool` as the enforcement layer:** Encode approved AMI families, `amiSelectorTerms` pinning to validated AMI IDs or tags, and required taints/labels directly in `EC2NodeClass`; any node not matching these specs is never provisioned, making the node pool itself the policy boundary.
+- **Runtime threat detection:** Deploy Falco as a DaemonSet with eBPF driver (preferred over kernel module on modern kernels) scoped to syscall rules tuned for your workloads; route alerts to EventBridge → Security Hub for SOC triage, and define automated containment responses (node cordon + pod eviction) via Lambda for critical rule hits.
+- **IMDSv2 enforcement:** Set `HttpTokens: required` and `HttpPutResponseHopLimit: 1` on all launch templates to prevent container workloads from reaching the instance metadata endpoint, closing a common lateral movement path; enforce via SCP on the AWS Organization level as a backstop.
+- **Developer velocity guardrails:** Provide a self-service "node debug mode" namespace where specific workloads can run on tainted debug nodes with slightly relaxed profiles, so security hardening doesn't block legitimate troubleshooting while keeping production nodes locked down.
+- **Drift detection:** Run `kube-bench` as a periodic CronJob DaemonSet and ship results to S3/Athena; alert on any node falling below the benchmark threshold between AMI refreshes.
+
+---
+
+### Q: Behavioral — Your organization's platform team is asked to design a multi-region EKS active-active architecture for a tier-1 service. The application team expects zero RPO and sub-60-second RTO. How do you approach the conversation and the design?
+
+**How to frame and structure the response:**
+
+- **Challenge the requirements first:** Begin by facilitating a requirements workshop to distinguish between *zero RPO* (no data loss, implying synchronous multi-region replication) and *sub-60s RTO* (fast failover, which is achievable with active-active routing); clarify that true zero RPO at the data layer across geographically distant regions imposes write latency penalties that the application team must explicitly accept.
+- **Control plane per region, shared GitOps source of truth:** Deploy independent EKS clusters per region (never federate control planes); use a single Flux/ArgoCD source (multi-region Git repo mirroring) so application manifests are identical, eliminating configuration drift as a failure mode.
+- **Data layer options and trade-offs:** Present Aurora Global Database (sub-1s replication lag, ~1s RPO in practice) for RDBMS, DynamoDB Global Tables (last-writer-wins, true active-active) for key-value, and Kafka MirrorMaker 2 / Amazon MSK replication for streaming; make the application team own the conflict-resolution model.
+- **Traffic routing:** Use Route 53 latency-based or health-check–weighted routing with low TTLs (≤30s) in front of regional ALBs/NLBs; configure health checks against a synthetic canary endpoint in each cluster so failover triggers within seconds of a regional cluster becoming unhealthy.
+- **Stateless pod design as a prerequisite:** Require all pods to externalize session state (ElastiCache Global Datastore) and be fully disposable; enforce this via admission policy that rejects `emptyDir`-backed session storage in production namespaces.
+- **RTO validation:** Run quarterly chaos experiments (terminate entire regional cluster, block AZ, inject latency) using AWS Fault Injection Simulator and measure actual RTO against the SLA; document results as evidence for the SLA contract.
+- **Honest expectation-setting:** Communicate that "zero RPO" is a design target, not a guarantee — commit to a measured RPO of <5 seconds for the data tier and document it as the contractual SLA, with zero RPO as the aspirational goal pending synchronous replication trade-off acceptance.
+
+---
+
+### Q: A production EKS cluster's Cluster Autoscaler is consistently failing to scale down underutilized nodes even though pods have been evicted and nodes appear empty. How do you diagnose and fix this?
+
+**Systematic diagnosis:**
+
+- **Check CA scale-down eligibility logs:** `kubectl logs -n kube-system deployment/cluster-autoscaler | grep "scale_down"` — CA emits per-node reasons for blocking scale-down; common culprits include `system-cluster-critical` or `system-node-critical` priority class pods (e.g., `kube-proxy`, CNI pods) that CA considers non-evictable, or pods with local storage (`emptyDir` with `medium: Memory`) which CA treats as unsafe to evict by default.
+- **PodDisruptionBudget blocks:** A PDB with `minAvailable: 1` on a single-replica DaemonSet-like workload can make a node appear occupied to CA even when the workload is otherwise idle; audit PDBs across namespaces against actual pod counts.
+- **Node annotations:** Check for `cluster-autoscaler.kubernetes.io/scale-down-disabled: "true"` annotation on nodes — sometimes applied manually or by scripts and forgotten; remove if unintentional.
+- **`--skip-nodes-with-local-storage` flag:** If CA is deployed with `--skip-nodes-with-local-storage=true` (the default), any pod using `emptyDir` blocks scale-down of its node; audit whether workloads using `emptyDir` for scratch space can be migrated to ephemeral volumes or the flag tuned.
+- **`--

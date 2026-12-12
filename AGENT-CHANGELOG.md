@@ -1579,3 +1579,21 @@ _Committed & pushed: yes_
 - How do you reason about and handle the "split-brain" condition in Gateway API where the Gateway controller and the data plane (e.g., Envoy) have diverged—the control plane reports a route as programmed, but the data plane still serves stale configuration?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-12 07:23:59
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8143 chars)
+- A production EKS cluster's pods are suddenly failing to pull images from Amazon ECR with `ImagePullBackOff`, but ECR repository policies and IAM permissions appear unchanged. How do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes node-level security hardening at scale — ensuring CIS-compliant OS configuration, runtime threat detection, and minimal attack surface without impeding developer velocity?
+- Behavioral — Your organization's platform team is asked to design a multi-region EKS active-active architecture for a tier-1 service. The application team expects zero RPO and sub-60-second RTO. How do you approach the conversation and the design?
+- A production EKS cluster's Cluster Autoscaler is consistently failing to scale down underutilized nodes even though pods have been evicted and nodes appear empty. How do you diagnose and fix this?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (7572 chars)
+- How does Gateway API's `HTTPRoute` handle query parameter matching, and what are the limitations and pitfalls compared to header-based routing?
+- A team reports that an `HTTPRoute` attached to a `Gateway` works in staging but `502 Bad Gateway` errors appear in production for the same manifest. How do you systematically diagnose this?
+- What is the purpose of `HTTPRoute` `parentRef.sectionName` versus attaching to the `Gateway` as a whole, and how does listener-level TLS mode interact with what an `HTTPRoute` can configure?
+- How would you design Gateway API resources for a platform that needs to support both internal (VPC-only) and external (internet-facing) traffic for the same application, and what are the security controls you would enforce?
+
+_Committed & pushed: yes_
