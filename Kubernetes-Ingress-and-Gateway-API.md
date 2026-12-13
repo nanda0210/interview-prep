@@ -3397,3 +3397,62 @@ The standard pattern is **two separate `Gateway` objects** provisioned by two se
 - **NetworkPolicy enforcement**: Back internal Gateway pods with NetworkPolicy that denies traffic from outside the VPC CIDR, providing defense-in-depth even if a misconfigured route is accidentally attached to the wrong Gateway.
 - **GitOps segregation**: Store external and internal `Gateway` manifests in separate repos or Kustomize overlays with different approver RBAC, so a PR to expose an internal service externally requires explicit review.
 - **Audit and drift detection**: Use OPA/Gatekeeper or Kyverno policies to prevent `HTTPRoute` resources in non-approved namespaces from referencing the external `Gateway`, catching misconfiguration before it reaches production.
+
+
+---
+
+## 🗓️ Added 2026-12-13 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-13 05:49 -->
+
+### Q: How does Gateway API's `HTTPRoute` handle the `ObservedGeneration` field on status conditions, and why is it critical for detecting stale or unreconciled configuration in GitOps pipelines?
+
+**Key points an interviewer wants to hear:**
+
+- Each condition in `HTTPRoute.status.parents[*].conditions` includes `observedGeneration`, which reflects the `metadata.generation` of the resource at the time the controller last reconciled it.
+- If `observedGeneration` < `metadata.generation`, the controller has not yet processed the latest spec change—status conditions may describe an outdated configuration, not the current one.
+- In GitOps pipelines (Argo CD, Flux), health checks that only look at `Ready: True` without validating `observedGeneration` will falsely report success immediately after a commit, before the controller has acted.
+- Correct health assessment: compare `status.parents[*].conditions[*].observedGeneration == metadata.generation` AND the condition type `Accepted` and `ResolvedRefs` are both `True`.
+- This is especially dangerous during canary rollouts: a weight change in an `HTTPRoute` may appear "healthy" in CI while the data plane still carries the old weights.
+- Controllers that are crashlooping or overwhelmed will stall `observedGeneration`, making this field a reliable canary for controller health beyond just the route itself.
+- Operational practice: add `observedGeneration` checks to admission webhooks or CD pipeline gates; alert when the gap persists beyond a threshold (e.g., 60 seconds).
+
+---
+
+### Q: What are the operational implications of `Gateway` listener `hostname` wildcards, and what conflicts arise when combining wildcard and exact hostname listeners on the same port?
+
+**Key points an interviewer wants to hear:**
+
+- A listener `hostname` of `*.example.com` matches any single-label subdomain; a bare `*` or omitted hostname matches all hostnames. These are not regex—they follow RFC 1123 wildcard rules.
+- Conflict rule (per spec): a more specific hostname always wins. An `HTTPRoute` with `hostnames: ["api.example.com"]` will bind to an exact-match listener over a wildcard listener, even if both are on the same port.
+- If two listeners have the same specificity (e.g., both are `*.example.com`) on the same port, the `Gateway` enters a `ListenerConflict` condition; implementations must mark one or both listeners as invalid.
+- Routes binding to a wildcard listener inherit that listener's TLS certificate, which must be a wildcard cert or SANs must cover matched hostnames—mismatches cause `ResolvedRefs: False` with reason `InvalidCertificateRef`.
+- A common pitfall: a platform team adds a new exact-hostname listener for `api.example.com` but forgets to move the `HTTPRoute`'s `parentRef.sectionName`—the route silently continues attaching to the wildcard listener, bypassing tighter policies on the exact listener.
+- Operational practice: audit `status.listeners[*].attachedRoutes` counts after any listener change; unexpected drops indicate routes that stopped binding.
+
+---
+
+### Q: A team reports that an `HTTPRoute` match with `method: GET` works correctly, but after adding an identical rule for `method: POST` to the same path, POST requests return 404. How do you diagnose and resolve this?
+
+**Key points an interviewer wants to hear:**
+
+- Gateway API `HTTPRoute` rule evaluation is **ordered**: rules are evaluated top-to-bottom within a route, and the first matching rule wins. A `GET` rule placed before a more specific or equal `POST` rule will not shadow `POST` because method is an independent match axis—but rule order still matters if one rule omits the method match entirely.
+- The most likely cause: an earlier rule matches the same path **without** a method constraint (catching all methods), so `POST` requests match that rule first and are forwarded to a backend that returns 404 or rejects the method.
+- Diagnosis steps: inspect `HTTPRoute.spec.rules` order; check if any earlier rule has only a `path` match with no `method` field (which acts as a wildcard); use the implementation's access logs or Envoy's `x-envoy-upstream-service-time` to identify which rule is actually matching.
+- Resolution: reorder rules so more-specific matches (method + path) appear before less-specific ones, or consolidate into a single rule with multiple `matches` entries if the backends are the same.
+- A secondary cause: the implementation does not support method matching (it is in the "extended" conformance tier, not "core"). Verify conformance with the implementation's docs; some controllers silently ignore unsupported match fields.
+- Validation: use `kubectl exec` with `curl -X POST` from within the cluster against the Gateway's internal address, bypassing any external firewall rules, to isolate the routing layer.
+
+---
+
+### Q: How do you design a Gateway API architecture for a SaaS platform where each customer tenant gets an isolated subdomain (`tenant-a.platform.io`) but shares a single `Gateway`, and how do you prevent cross-tenant traffic leakage or policy escape?
+
+**Key points an interviewer wants to hear:**
+
+- **Listener-per-tenant vs. shared wildcard listener**: a wildcard listener (`*.platform.io`) reduces listener count and simplifies cert management (wildcard cert), but all tenant `HTTPRoute`s share the same listener policy surface. Per-tenant listeners provide stricter policy isolation but scale poorly beyond ~100 tenants (many implementations have limits).
+- **Namespace isolation**: place each tenant's `HTTPRoute` in a dedicated namespace; use `Gateway.spec.listeners[*].allowedRoutes.namespaces.from: Selector` with a label selector to restrict which namespaces can bind, preventing a rogue tenant from attaching to another tenant's listener section.
+- **`ReferenceGrant` discipline**: never issue blanket cross-namespace `ReferenceGrant`s; each tenant's namespace should only grant access to their own backends. Audit grants with `kubectl get referencegrant -A`.
+- **Policy isolation**: attach rate-limiting and auth policies at the `HTTPRoute` level per tenant rather than at the `Gateway` level, so a misconfigured tenant policy cannot affect others. Use `PolicyAttachment` targeting the route, not the gateway.
+- **Hostname binding enforcement**: set `HTTPRoute.spec.hostnames` explicitly to the tenant's subdomain; the Gateway controller should reject routes that claim hostnames outside their `AllowedRoutes` scope—validate this with admission webhooks or OPA/Kyverno policies.
+- **Traffic leakage testing**: in pre-production, verify that `curl -H "Host: tenant-b.platform.io"` from tenant-A's pod returns 404 or 403, not tenant-B's content; automate this as a cross-tenant boundary test in CI.
+- **Audit surface**: regularly reconcile `status.listeners[*].attachedRoutes` counts and diff against expected tenant-route mappings; unexpected route attachments are an early signal of misconfiguration or attempted escape.

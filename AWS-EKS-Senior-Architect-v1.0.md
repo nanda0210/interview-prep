@@ -8103,3 +8103,64 @@ The symptom pattern — healthy resources but deadline errors — points to netw
 - **Node annotations:** Check for `cluster-autoscaler.kubernetes.io/scale-down-disabled: "true"` annotation on nodes — sometimes applied manually or by scripts and forgotten; remove if unintentional.
 - **`--skip-nodes-with-local-storage` flag:** If CA is deployed with `--skip-nodes-with-local-storage=true` (the default), any pod using `emptyDir` blocks scale-down of its node; audit whether workloads using `emptyDir` for scratch space can be migrated to ephemeral volumes or the flag tuned.
 - **`--
+
+
+---
+
+## 🗓️ Added 2026-12-13 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-13 05:49 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes API priority and fairness (APF) — ensuring critical control-plane operations are never starved by noisy tenants at scale?
+
+**Key points an interviewer wants to hear:**
+
+- **Understand the problem:** Without APF tuning, a single runaway controller, mass rollout, or `kubectl` flood can exhaust the kube-apiserver's in-flight request budget, causing cascading 429s that starve critical system operations (node heartbeats, scheduler, etc.).
+- **Audit current flow schemas:** Use `kubectl get flowschemas` and `kubectl get prioritylevelconfigurations` to understand how requests are bucketed. EKS ships with AWS-managed defaults; map which tenant workloads fall into `global-default` vs. more privileged levels.
+- **Create tenant-scoped FlowSchemas:** Define `FlowSchema` resources that match requests by `userAgent`, `serviceAccount`, or `namespace` and assign them to purpose-built `PriorityLevelConfiguration` objects with appropriate `nominalConcurrencyShares` and queue depth, keeping platform-critical identities (node agents, Karpenter, cluster-autoscaler) in a protected level.
+- **Set conservative limits for noisy sources:** Assign CI pipeline service accounts, mass-reconcile controllers, and batch job operators to a low-share `PriorityLevelConfiguration` with `LimitedPriority` and small queue counts so they shed load before system components feel pressure.
+- **Observe via metrics:** Expose `apiserver_flowcontrol_*` metrics through CloudWatch Container Insights or Prometheus; alert on `request_wait_duration_seconds` and `rejected_requests_total` broken down by `flowSchema` and `priorityLevel`.
+- **Enforce via admission and GitOps:** Use OPA/Gatekeeper or Kyverno to prevent teams from creating `FlowSchema` or `PriorityLevelConfiguration` resources outside the platform namespace, and manage all APF configuration through GitOps so changes are reviewed and auditable.
+- **Test under load:** Run chaos/load tests (e.g., `kubectl-load`) targeting a staging cluster to validate that critical workloads remain unaffected while noisy tenants receive 429s gracefully and retry with exponential back-off.
+
+---
+
+### Q: A production EKS cluster's pods are stuck in `Terminating` state indefinitely after a node is drained — finalizers are present, but the controllers responsible for them appear healthy. How do you diagnose and resolve this?
+
+**Key diagnosis steps:**
+
+1. **Identify the blocking finalizers:** `kubectl get pod <name> -o jsonpath='{.metadata.finalizers}'` — common culprits are `foregroundDeletion`, service-mesh sidecar finalizers, or custom operator finalizers.
+2. **Check controller logs:** If a custom controller owns the finalizer, inspect its logs for reconciliation errors — it may be failing silently (rate-limited, panicking, or unable to reach a dependency like a database or external API).
+3. **Verify the controller's RBAC and IRSA:** A controller unable to PATCH the pod to remove its finalizer due to an expired IRSA token or missing RBAC permission will stall indefinitely without obvious errors.
+4. **Look for a deletion timestamp loop:** Confirm `metadata.deletionTimestamp` is set. If the owning controller has itself been deleted or is not watching the right namespace, it will never fire the finalizer cleanup path.
+5. **Service mesh angle:** Istio's `istio-proxy` sidecar can delay termination if it shuts down before the application container finishes; check `preStop` hooks and `EXIT_ON_ZERO_ACTIVE_CONNECTIONS` settings.
+6. **Resolution:** Fix the root cause (controller bug, IRSA refresh, RBAC grant). As a last resort for non-critical pods, manually remove the finalizer with `kubectl patch pod <name> -p '{"metadata":{"finalizers":[]}}' --type=merge` — but document this as a workaround, not a fix.
+7. **Prevention:** Enforce controller readiness probes, set a `terminationGracePeriodSeconds` appropriate to workload SLA, and add an alerting rule on pods with `deletionTimestamp` older than 10 minutes.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes custom resource definition (CRD) lifecycle safety — ensuring CRD upgrades, schema changes, and removals never break running operators or dependent workloads at scale?
+
+**Key points an interviewer wants to hear:**
+
+- **Version multi-tenancy in CRDs:** Always define at least two served versions (`v1alpha1` → `v1`) with a `conversion webhook` backed by a stable deployment, so operators pinned to older versions continue to work during the transition period.
+- **Structural schema enforcement:** Require `spec.validation.openAPIV3Schema` on all CRDs via a Kyverno/Gatekeeper policy; this catches breaking field removals at admission time and enables server-side apply conflict detection.
+- **CRD upgrade pipeline:** Treat CRD manifests as versioned artifacts in GitOps. Gate CRD schema changes behind a PR review that includes a compatibility matrix, and run `crd-diff` tooling (e.g., `kube-openapi` diff or `kubeconform`) in CI to flag breaking changes.
+- **Storage version migration:** When promoting a new storage version, run the `StorageVersionMigrator` or a custom migration Job before marking the old version as not-stored, preventing stale objects that cannot be decoded after the old schema is removed.
+- **Operator coordination:** Require operators to declare their minimum CRD version in their Helm chart `values.yaml`; a platform admission webhook rejects operator installs that require a CRD version not yet served by the cluster.
+- **Removal policy:** Enforce a deprecation window (e.g., two cluster upgrade cycles) before removing a served version. Announce via a platform changelog and use `kubectl.kubernetes.io/last-applied-configuration` audits to verify no active objects use the deprecated version.
+- **Multi-cluster rollout:** Promote CRD changes through dev → staging → production clusters via GitOps promotion gates, using health checks that confirm all existing CRs are successfully converted before proceeding.
+
+---
+
+### Q: Behavioral — Your organization's security team issues an emergency mandate requiring all EKS workloads to enforce mutual TLS (mTLS) between services within 30 days, but most development teams have no service-mesh experience and you have 40 microservices across three clusters. How do you lead this initiative?
+
+**Key points an interviewer wants to hear:**
+
+- **Start with an inventory and risk triage:** Within the first 48 hours, catalog all 40 services by sensitivity (data classification, internet-facing vs. internal), traffic patterns, and existing TLS posture. This lets you sequence rollout by risk and complexity rather than alphabetically.
+- **Choose and standardize the mechanism centrally:** Decide on a single approach (e.g., Istio with `PeerAuthentication` in `PERMISSIVE` mode moving to `STRICT`, or AWS App Mesh with mTLS via ACM Private CA) rather than letting teams pick their own — standardization is what makes the 30-day window achievable.
+- **Platform team owns the mesh layer:** Frame it to dev teams as infrastructure they consume, not something they implement. The platform team installs the service mesh via GitOps, injects sidecars via namespace labels, and issues certificates — teams do not write TLS code.
+- **Phased rollout with observability gates:** Week 1–2: `PERMISSIVE` mode everywhere with mesh telemetry showing plaintext vs. mTLS traffic ratios per service. Week 3–4: flip services to `STRICT` namespace-by-namespace once their metrics confirm all inbound traffic is already mTLS. This avoids a big-bang cutover.
+- **Automate compliance verification:** Write a Kyverno or OPA policy that checks for a compliant `PeerAuthentication` object in every namespace, and surface a compliance dashboard to the security team so they have live visibility rather than point-in-time attestations.
+- **Manage exceptions formally:** Establish a waiver process for services with legitimate blockers (legacy protocols, vendor constraints) with a named owner and hard expiry date, preventing the exception list from becoming permanent.
+- **Communicate and support:** Run office hours, provide a migration runbook, and assign a

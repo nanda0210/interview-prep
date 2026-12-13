@@ -1597,3 +1597,21 @@ _Committed & pushed: yes_
 - How would you design Gateway API resources for a platform that needs to support both internal (VPC-only) and external (internet-facing) traffic for the same application, and what are the security controls you would enforce?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-13 05:49:57
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8337 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes API priority and fairness (APF) — ensuring critical control-plane operations are never starved by noisy tenants at scale?
+- A production EKS cluster's pods are stuck in `Terminating` state indefinitely after a node is drained — finalizers are present, but the controllers responsible for them appear healthy. How do you diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes custom resource definition (CRD) lifecycle safety — ensuring CRD upgrades, schema changes, and removals never break running operators or dependent workloads at scale?
+- Behavioral — Your organization's security team issues an emergency mandate requiring all EKS workloads to enforce mutual TLS (mTLS) between services within 30 days, but most development teams have no service-mesh experience and you have 40 microservices across three clusters. How do you lead this initiative?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (7026 chars)
+- How does Gateway API's `HTTPRoute` handle the `ObservedGeneration` field on status conditions, and why is it critical for detecting stale or unreconciled configuration in GitOps pipelines?
+- What are the operational implications of `Gateway` listener `hostname` wildcards, and what conflicts arise when combining wildcard and exact hostname listeners on the same port?
+- A team reports that an `HTTPRoute` match with `method: GET` works correctly, but after adding an identical rule for `method: POST` to the same path, POST requests return 404. How do you diagnose and resolve this?
+- How do you design a Gateway API architecture for a SaaS platform where each customer tenant gets an isolated subdomain (`tenant-a.platform.io`) but shares a single `Gateway`, and how do you prevent cross-tenant traffic leakage or policy escape?
+
+_Committed & pushed: yes_
