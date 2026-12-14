@@ -3456,3 +3456,72 @@ The standard pattern is **two separate `Gateway` objects** provisioned by two se
 - **Hostname binding enforcement**: set `HTTPRoute.spec.hostnames` explicitly to the tenant's subdomain; the Gateway controller should reject routes that claim hostnames outside their `AllowedRoutes` scope—validate this with admission webhooks or OPA/Kyverno policies.
 - **Traffic leakage testing**: in pre-production, verify that `curl -H "Host: tenant-b.platform.io"` from tenant-A's pod returns 404 or 403, not tenant-B's content; automate this as a cross-tenant boundary test in CI.
 - **Audit surface**: regularly reconcile `status.listeners[*].attachedRoutes` counts and diff against expected tenant-route mappings; unexpected route attachments are an early signal of misconfiguration or attempted escape.
+
+
+---
+
+## 🗓️ Added 2026-12-14 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-14 05:27 -->
+
+### Q: How does Gateway API's `HTTPRoute` handle the ordering and precedence of multiple match rules within a single route, and what bugs arise when developers assume top-down priority?
+
+**Model Answer:**
+
+Gateway API specifies a **deterministic precedence algorithm** for match selection—it does *not* simply use "first match wins" like NGINX location blocks. The specification mandates that more specific matches win, ranked in this order:
+1. Longest **hostname** match
+2. Longest **path** match (Exact > PathPrefix by length > RegularExpression)
+3. **Method** match present vs. absent
+4. Number of **header** matches (more headers = higher precedence)
+5. Number of **query parameter** matches
+
+A common bug: developers place a broad `PathPrefix: /api` rule above a specific `Exact: /api/health` rule, assuming order matters, but the implementation correctly routes `/api/health` to the more-specific match regardless of rule position. The danger is that behavior *looks* correct until a team switches implementations or upgrades, where a subtly different reading of the spec causes a regression. Teams should write conformance tests explicitly exercising match overlap, never rely on rule ordering for correctness, and treat match specificity as the only authoritative signal.
+
+---
+
+### Q: A team exposes a WebSocket service via an `HTTPRoute` and reports that connections drop every 60 seconds. What is your diagnostic and resolution approach?
+
+**Model Answer:**
+
+WebSocket connections are long-lived HTTP/1.1 upgrades; the 60-second drop is a classic **idle timeout** symptom at one of several layers:
+
+- **Gateway/proxy timeout**: Most implementations default HTTP idle or read timeouts to 60 s. Check the `GatewayClass` parametersRef config or implementation-specific policy (e.g., Envoy Gateway's `ClientTrafficPolicy`, GKE's `BackendConfig`) for `idleTimeout` / `connectionIdleTimeout` settings.
+- **Cloud LB timeout**: The backing cloud LoadBalancer Service may impose its own 60 s TCP idle timeout (AWS NLB default is 350 s, but ALB is 60 s). Annotate the Service or configure via `infrastructure.annotations` on the Gateway.
+- **Upstream keepalive**: The backend Pod may close idle connections after 60 s.
+
+Resolution path:
+1. Increase the idle/read timeout in the implementation's policy resource to match expected session duration.
+2. Configure the cloud LB timeout to exceed the application timeout.
+3. Implement application-level WebSocket ping/pong heartbeats as a defense-in-depth measure.
+4. Confirm with `tcpdump` or Envoy access logs whether the FIN originates from the proxy, the LB, or the backend.
+
+Gateway API has no native `HTTPRoute`-level timeout field for WebSocket—you must use implementation-specific extension points, which is itself a portability trade-off to document.
+
+---
+
+### Q: What is the purpose of Gateway API's `HTTPRoute` `timeouts` field (introduced in Standard channel v1.0), and how do `request` and `backendRequest` timeouts interact during retries?
+
+**Model Answer:**
+
+The `timeouts` stanza on `HTTPRoute` provides **implementation-portable timeout control** without relying on annotations:
+
+- **`timeouts.request`**: End-to-end timeout for the entire client request, measured from when the proxy receives the first byte to when the response is fully sent. If exceeded, the proxy returns 504.
+- **`timeouts.backendRequest`**: Timeout for a *single* backend attempt—from the proxy opening a connection to the backend to receiving a complete response. Must be ≤ `request` timeout; implementations should reject or warn if violated.
+
+**Interaction with retries**: If a `BackendLBPolicy` or implementation retry policy is configured, each retry attempt is bounded by `backendRequest`, but all attempts together must complete within `request`. For example, with `request: 10s`, `backendRequest: 3s`, and 3 retries, you have at most ~3 attempts of 3 s each but the total wall-clock cannot exceed 10 s. Setting `backendRequest` without `request` is valid but means a single slow backend can hold the connection indefinitely. A common misconfiguration is setting them equal, leaving zero budget for retries. Teams should explicitly model `request >= backendRequest × (1 + retryCount)` and document the math in their runbooks.
+
+---
+
+### Q: Describe a production incident where you would use `kubectl debug` or ephemeral containers to diagnose a Gateway API data-plane issue, and what would you look for?
+
+**Behavioral / Troubleshooting Answer:**
+
+**Scenario**: An `HTTPRoute` correctly resolves in control-plane status (all conditions `True`, `ResolvedRefs` happy) but a subset of requests return 503 intermittently with no backend errors in application logs.
+
+**Diagnosis approach**:
+1. **Ephemeral container on the proxy Pod**: `kubectl debug -it <envoy-pod> --image=nicolaka/netshoot --target=envoy` to run `curl` directly against the upstream cluster endpoint, bypassing xDS config questions—isolates whether the issue is routing config vs. network reachability.
+2. **Inspect Envoy admin API**: Port-forward to `:9901`, hit `/clusters` to verify the upstream endpoints are `HEALTHY` and the EDS membership matches `EndpointSlices`. A common root cause is a `readinessProbe` flap marking pods unhealthy in Envoy's view before Kubernetes removes them from Endpoints.
+3. **Access log sampling**: Enable Envoy's access log with `%RESPONSE_FLAGS%`—flag `UH` ("no healthy upstream") or `UO` ("upstream overflow/circuit breaker open") directly identifies the failure mode without needing a full trace.
+4. **Control-plane sync lag**: Check the Gateway controller's reconcile queue depth and xDS push latency metrics; a slow controller may cause stale cluster membership during rolling deploys.
+
+The key interviewer signal: distinguishing *control-plane correctness* (status conditions) from *data-plane reality* (xDS state, health checks) and having concrete tools to inspect each layer independently.

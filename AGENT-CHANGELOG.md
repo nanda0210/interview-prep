@@ -1615,3 +1615,21 @@ _Committed & pushed: yes_
 - How do you design a Gateway API architecture for a SaaS platform where each customer tenant gets an isolated subdomain (`tenant-a.platform.io`) but shares a single `Gateway`, and how do you prevent cross-tenant traffic leakage or policy escape?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-14 05:27:15
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8171 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes vertical scaling — ensuring VPA recommendations are acted on safely without causing cascading restarts or over-provisioning in production?
+- A production EKS cluster's pods are intermittently crashing with `OOMKilled` even though memory limits appear generous — profiling shows the application memory is well within limits. What is your systematic diagnosis approach?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes RBAC hygiene at scale — ensuring least-privilege access is maintained as teams and service accounts proliferate across namespaces?
+- Behavioral — Your organization's EKS platform team is asked to establish a formal capacity planning process for a fleet of 12 shared EKS clusters serving 200 microservices. How do you approach it?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (6030 chars)
+- How does Gateway API's `HTTPRoute` handle the ordering and precedence of multiple match rules within a single route, and what bugs arise when developers assume top-down priority?
+- A team exposes a WebSocket service via an `HTTPRoute` and reports that connections drop every 60 seconds. What is your diagnostic and resolution approach?
+- What is the purpose of Gateway API's `HTTPRoute` `timeouts` field (introduced in Standard channel v1.0), and how do `request` and `backendRequest` timeouts interact during retries?
+- Describe a production incident where you would use `kubectl debug` or ephemeral containers to diagnose a Gateway API data-plane issue, and what would you look for?
+
+_Committed & pushed: yes_

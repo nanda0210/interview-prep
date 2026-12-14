@@ -8164,3 +8164,70 @@ The symptom pattern — healthy resources but deadline errors — points to netw
 - **Automate compliance verification:** Write a Kyverno or OPA policy that checks for a compliant `PeerAuthentication` object in every namespace, and surface a compliance dashboard to the security team so they have live visibility rather than point-in-time attestations.
 - **Manage exceptions formally:** Establish a waiver process for services with legitimate blockers (legacy protocols, vendor constraints) with a named owner and hard expiry date, preventing the exception list from becoming permanent.
 - **Communicate and support:** Run office hours, provide a migration runbook, and assign a
+
+
+---
+
+## 🗓️ Added 2026-12-14 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-14 05:26 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes vertical scaling — ensuring VPA recommendations are acted on safely without causing cascading restarts or over-provisioning in production?
+
+**Model Answer:**
+
+- **VPA in Recommendation-only mode first:** Deploy VPA with `updateMode: "Off"` initially to harvest `LowerBound`, `Target`, and `UpperBound` recommendations without triggering pod evictions, feeding data into your rightsizing pipeline or Grafana dashboards.
+- **Staged update modes:** Graduate to `updateMode: "Initial"` for stateless workloads (applies on pod creation only, no live evictions) before considering `"Auto"` for non-critical workloads, keeping `"Auto"` away from StatefulSets and latency-sensitive services entirely.
+- **HPA + VPA coexistence guard:** Never let VPA control CPU on the same resource dimension as HPA — configure VPA to manage only memory, or use custom/external metrics for HPA, to prevent the two controllers fighting each other and causing thrash.
+- **PodDisruptionBudgets as a safety net:** Ensure every production Deployment has a PDB so VPA-driven evictions cannot take down more replicas than tolerable; VPA respects PDBs during `"Auto"` mode evictions.
+- **Admission webhook ordering:** VPA's mutating webhook must run before other mutating webhooks that set resource limits; validate webhook ordering in your MutatingWebhookConfiguration chain after every add-on upgrade.
+- **Cap recommendations with `resourcePolicy`:** Set `minAllowed` and `maxAllowed` per container in the VPA spec to prevent wild outlier recommendations (e.g., a memory spike during a load test inflating the recommendation permanently).
+- **Golden signal alerting on VPA churn:** Alert on abnormally high pod restart rates correlated with VPA activity using CloudWatch Container Insights or Prometheus; auto-pause VPA `"Auto"` mode if restart rate exceeds threshold.
+- **Multi-day history window:** Ensure the VPA Recommender's `--history-length` covers at least 7–14 days to smooth weekend/weekday traffic patterns; back this with Metrics Server retention or Prometheus long-term storage (Thanos/Cortex).
+
+---
+
+### Q: A production EKS cluster's pods are intermittently crashing with `OOMKilled` even though memory limits appear generous — profiling shows the application memory is well within limits. What is your systematic diagnosis approach?
+
+**Model Answer:**
+
+The first distinction to make is between cgroup memory limit OOM kills and kernel-level OOM kills — check `kubectl describe pod` exit code (`137`) and `dmesg`/node journal (`oom_reaper`) to confirm it is a cgroup-enforced kill, not a node-level memory pressure event.
+
+**Likely culprits and checks:**
+- **JVM/runtime off-heap memory:** JVM processes (and Go, .NET, Rust runtimes) allocate memory outside the heap — thread stacks, metaspace, direct buffers, JNI, and mapped files all count against the cgroup limit but are invisible to heap profilers. Confirm with `cat /sys/fs/cgroup/memory/memory.usage_in_bytes` from inside the container.
+- **Shared memory and tmpfs:** `/dev/shm` is backed by memory; large shared memory allocations (e.g., PyTorch multiprocessing) or oversized `emptyDir` with `medium: Memory` count toward the container's memory limit.
+- **Page cache eviction timing:** The kernel may not evict page cache quickly enough under sudden allocation bursts; `memory.stat` within the cgroup will show `cache` values — high cache can mask true headroom.
+- **Multi-container pods:** Confirm whether the OOMKilled container is the app or a sidecar (e.g., Envoy proxy, Fluent Bit) — sidecars share the pod's cgroup hierarchy but have their own limits; a sidecar OOM kills only that container but can cause the app to restart if `restartPolicy` cascades.
+- **Limit vs. request skew with memory overcommit:** If limits are set but requests are very low, the node scheduler may place too many pods on one node — use `kubectl top nodes` and `kubectl describe node` to check `Allocatable` vs. actual consumption.
+- **Resolution path:** Increase limits incrementally with VPA recommendations, instrument JVM with `-XX:MaxRAMPercentage`, set explicit metaspace caps, and add `memory.usage_in_bytes` as a CloudWatch custom metric via the Container Insights daemonset for proactive alerting before the kill.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes RBAC hygiene at scale — ensuring least-privilege access is maintained as teams and service accounts proliferate across namespaces?
+
+**Model Answer:**
+
+- **RBAC-as-code with GitOps:** Manage all `Role`, `ClusterRole`, `RoleBinding`, and `ClusterRoleBinding` objects through Git (Flux/ArgoCD); no human applies RBAC changes directly to the cluster, and PR reviews serve as the access-control gate.
+- **Namespace-scoped roles over cluster-scoped by default:** Teams should receive `Role` + `RoleBinding` scoped to their namespace; `ClusterRole` grants require an explicit, documented exception reviewed by the platform team — enforced via OPA/Gatekeeper policy denying unapproved `ClusterRoleBinding` subjects.
+- **Service account proliferation control:** Each workload gets its own dedicated `ServiceAccount`; the default service account has `automountServiceAccountToken: false` enforced cluster-wide via admission policy, preventing accidental token exposure.
+- **Regular access reviews with `kubectl-who-can` / `rbac-tool`:** Run scheduled CI jobs using `kubectl-who-can` or `rakkess` to enumerate effective permissions per namespace; diff output against an approved baseline and alert on drift.
+- **Prohibit wildcard verbs and resources:** Gatekeeper policy rejects any `Role` or `ClusterRole` containing `verbs: ["*"]` or `resources: ["*"]` without a platform-team override annotation — catches overly broad grants at admission time.
+- **Audit log–driven anomaly detection:** Stream control plane audit logs to CloudWatch/SIEM; alert on `ClusterRoleBinding` creation events, privilege escalation verbs (`escalate`, `bind`, `impersonate`), and access to `secrets` resources outside expected service accounts.
+- **IRSA as the identity primitive for AWS access:** Keep AWS IAM permissions out of RBAC entirely — use IRSA so Kubernetes RBAC and AWS IAM policies are audited independently, with IRSA trust policies scoped to specific namespace + service account pairs.
+- **Periodic automated cleanup:** Use a CI job to detect `RoleBindings` referencing deleted subjects (users/groups/service accounts that no longer exist) and open auto-PRs to remove them, preventing ghost permissions from accumulating.
+
+---
+
+### Q: Behavioral — Your organization's EKS platform team is asked to establish a formal capacity planning process for a fleet of 12 shared EKS clusters serving 200 microservices. How do you approach it?
+
+**Model Answer:**
+
+I start by separating capacity planning into two concerns: **node-level compute capacity** and **Kubernetes control plane scaling limits** (API server request rate, etcd size, object count), since both can become bottlenecks independently.
+
+**For compute capacity:**
+- Pull 90-day CPU and memory utilization trends per namespace from CloudWatch Container Insights or Prometheus/Thanos, broken down by p50/p95/p99 to avoid being misled by spike-driven averages.
+- Establish a per-cluster "headroom target" — typically 20–30% free allocatable capacity at all times — and alert when rolling 7-day utilization trends project a breach within 30 days.
+- Work with product teams to gather quarterly roadmap signals (new services, traffic growth estimates, batch job expansion) and translate these into node group sizing changes or Karpenter NodePool adjustments, committed as Terraform changes in a planning sprint.
+
+**For control plane limits:**
+- Track API request rate (from audit logs), etcd DB size (via CloudWatch EKS control plane metrics), and object counts (`kubectl get --all-namespaces` row counts for Pods, ConfigMaps, Secrets, CRDs) monthly; EKS managed control plane scales transparently but has
