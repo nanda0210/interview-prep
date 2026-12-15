@@ -8231,3 +8231,60 @@ I start by separating capacity planning into two concerns: **node-level compute 
 
 **For control plane limits:**
 - Track API request rate (from audit logs), etcd DB size (via CloudWatch EKS control plane metrics), and object counts (`kubectl get --all-namespaces` row counts for Pods, ConfigMaps, Secrets, CRDs) monthly; EKS managed control plane scales transparently but has
+
+
+---
+
+## 🗓️ Added 2026-12-15 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-15 11:49 -->
+
+### Q: A production EKS cluster's AWS Load Balancer Controller is successfully provisioning Network Load Balancers, but target pods are intermittently receiving traffic even when they are not yet ready — health checks are passing prematurely. How do you systematically diagnose and resolve this?
+
+**Key diagnostic steps and resolution:**
+
+- **Readiness probe misconfiguration**: Verify that all pods behind the NLB-backed Service have correctly tuned `readinessProbe` settings (initial delay, period, failure threshold). The NLB health check and the pod readiness gate must both succeed before traffic is sent.
+- **targetGroupBinding and readiness gates**: When using the AWS Load Balancer Controller, enable `pod readiness gates` (`elbv2.k8s.aws/pod-readiness-gate-inject: enabled` on the namespace). This injects a `PodReadinessGate` condition that blocks the pod from receiving NLB traffic until the target group registration health check passes — without it, kube-proxy begins routing immediately after the pod becomes Ready at the Kubernetes layer, before NLB registers the target.
+- **NLB health check timing gap**: NLB performs its own TCP/HTTP health checks on a configurable interval (default 10 s, threshold 3). Until those pass, the target is "initial" state, but Kubernetes has already marked the endpoint active. Align the readiness gate so the pod isn't marked Ready until after NLB reports healthy.
+- **`externalTrafficPolicy: Local` drain issues**: If set to `Local`, traffic only reaches nodes where a pod is running. During rolling deploys, the old pod may be terminating while the new pod hasn't passed NLB health checks — combine with `preStop` sleep and proper `terminationGracePeriodSeconds` to cover the gap.
+- **Deregistration delay**: Set the NLB target group deregistration delay (annotation `service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: deregistration_delay.timeout_seconds=30`) to ensure in-flight connections complete before a terminating pod is removed.
+- **Resolution**: Enable pod readiness gates cluster-wide, align NLB health check intervals with application startup time, set an appropriate `preStop` hook, and validate with `kubectl get pods -o wide` checking `READINESS GATES` column during rolling updates.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes node affinity, taints, and tolerations at scale — ensuring teams don't accidentally schedule latency-sensitive workloads on batch nodes and batch workloads don't consume reserved capacity?
+
+**Strategy:**
+
+- **Node group taxonomy via taints**: Define a standard taint taxonomy enforced at the Karpenter `NodeClass`/`NodePool` or managed node group level (e.g., `workload-class=batch:NoSchedule`, `workload-class=latency-sensitive:NoSchedule`, `workload-class=general:NoSchedule`). Nodes are always launched with the appropriate taint; workloads without the matching toleration cannot land there.
+- **Toleration governance via OPA/Gatekeeper or Kyverno**: Enforce policies that restrict which teams/namespaces may declare specific tolerations. For example, only namespaces labeled `tier=batch` may add `workload-class=batch` tolerations. This prevents teams from casually tolerating reserved node pools.
+- **Required node affinity via admission policy**: For latency-sensitive workloads, require a `requiredDuringSchedulingIgnoredDuringExecution` node affinity rule pointing to a node label (e.g., `workload-class=latency-sensitive`) — enforced via a mutating webhook that injects the affinity if the workload carries a team-defined annotation (`scheduling.platform/tier: latency-sensitive`).
+- **Karpenter NodePool consolidation boundaries**: Use separate Karpenter `NodePool` resources with `taints` and `limits` (CPU/memory caps per pool) so batch pools cannot consume unbounded resources and latency-sensitive pools maintain a minimum floor via `disruption.consolidateAfter: Never` or appropriate budgets.
+- **Cost accountability**: Tag node groups with `WorkloadClass` and use AWS Cost Explorer tag-based allocation so teams bear the cost of their reserved capacity tier.
+- **GitOps catalog**: Publish a Helm library chart with pre-configured scheduling presets (`batch`, `latency-sensitive`, `general`). Teams select a preset; the chart renders correct tolerations, affinities, and `priorityClassName` — reducing misconfiguration surface area.
+
+---
+
+### Q: Behavioral — Your organization's EKS platform team has just experienced a significant security incident where a compromised pod exfiltrated AWS credentials by querying the EC2 instance metadata service (IMDSv1) on the node. How did you lead the remediation and what architectural changes did you make to prevent recurrence?
+
+**Strong answer structure:**
+
+- **Immediate containment**: Isolated the affected node group by cordoning and draining nodes, rotated the IAM instance profile credentials (by replacing the instance profile or cycling the node), and revoked any external resources the exfiltrated credentials may have touched.
+- **Root cause**: IMDSv1 allows unauthenticated HTTP GET to `169.254.169.254` without a session token, and the pod had access because no network-level block existed and the node used IMDSv1.
+- **IMDSv2 enforcement**: Updated all launch templates to set `HttpTokens: required` (IMDSv2-only) and `HttpPutResponseHopLimit: 1` — the hop limit of 1 prevents pods from reaching IMDS because the TTL is exhausted before the packet reaches the host network namespace from a pod network namespace.
+- **IRSA migration**: Audited all workloads using node-level IAM roles for AWS API access and migrated them to IRSA (IAM Roles for Service Accounts), so each pod carries scoped, time-limited credentials rather than sharing the node role.
+- **Network policy block**: Added a `NetworkPolicy` (or VPC security group rule) blocking egress from pods to `169.254.169.254/32` as a defense-in-depth layer, enforced via Kyverno policy requiring the block in all namespaces.
+- **Detection going forward**: Enabled VPC Flow Logs filtered for traffic to `169.254.254.254`, created a CloudWatch alarm and GuardDuty finding rule (`UnauthorizedAccess:EC2/MetadataService`) to alert on future IMDS access attempts from unexpected sources.
+- **Process change**: Added IMDSv2 enforcement and hop-limit validation to the platform's Terraform module for EKS node groups and made it a required control in the security review checklist for new clusters.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes disruption budgets (PodDisruptionBudgets) at scale — ensuring platform-driven voluntary disruptions like node upgrades and Karpenter consolidation never violate application availability contracts?
+
+**Strategy:**
+
+- **PDB as a first-class platform contract**: Require every Deployment/StatefulSet with more than one replica to declare a `PodDisruptionBudget` as a condition of namespace provisioning. Enforce this via a Kyverno `ClusterPolicy` that validates PDB existence at admission time (using a background scan for existing workloads and a validating webhook for new ones).
+- **Minimum sensible defaults**: For teams that don't specify a PDB, inject a default via a mutating webhook: `maxUnavailable: 1` for Deployments and `minAvailable: 1` for StatefulSets. Teams may override with stricter policies; the platform prevents looser-than-default or missing PDBs.
+- **Karpenter disruption budget alignment**: Configure Karpenter `NodePool` disruption budgets (`disruption.budgets`) in the NodePool spec to cap the number of nodes being consolidated simultaneously. This provides a cluster-level governor so a large consolidation wave doesn't trigger mass evictions that overwhelm application PDBs.
+- **Rolling upgrade sequencing**: During cluster upgrades (managed node group rolling updates or Karpenter node replacement), use `kubectl drain --pod-eviction-timeout` with retry loops and monitor `kubectl get pdb -A` for `ALLOWED DISRUPTIONS: 0` signals. Automate this in the upgrade pipeline to pause drain if PDB budget is exhausted and retry after the application scales back up.
+- **

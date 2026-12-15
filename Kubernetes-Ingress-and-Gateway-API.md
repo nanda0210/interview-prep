@@ -3525,3 +3525,64 @@ The `timeouts` stanza on `HTTPRoute` provides **implementation-portable timeout 
 4. **Control-plane sync lag**: Check the Gateway controller's reconcile queue depth and xDS push latency metrics; a slow controller may cause stale cluster membership during rolling deploys.
 
 The key interviewer signal: distinguishing *control-plane correctness* (status conditions) from *data-plane reality* (xDS state, health checks) and having concrete tools to inspect each layer independently.
+
+
+---
+
+## 🗓️ Added 2026-12-15 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-15 11:50 -->
+
+### Q: How does Gateway API's `HTTPRoute` handle the case where a backend `ServicePort` is changed (e.g., port 8080 renamed or renumbered to 9090), and what are the operational risks during the transition?
+
+**Model Answer:**
+
+When an `HTTPRoute` references a `backendRef` by port number, changing the `ServicePort` number on the backing `Service` creates an immediate mismatch — the route still points to the old port, the `Service` no longer exposes it, and the implementation marks the backend as invalid (typically surfacing `ResolvedRefs` condition `False` with reason `BackendNotFound`). Traffic to that backend drops to zero or returns 5xx depending on the implementation's failure mode. Key operational risks and mitigations:
+
+- **Atomic rename strategy:** Add the new port to the `Service` spec _before_ updating the `HTTPRoute`, then remove the old port after confirming the route resolves correctly — avoiding any window of invalidity.
+- **Named ports reduce blast radius:** Referencing `backendRef.port` by name (using `ServicePort.name`) means you only update the `Service` definition; the `HTTPRoute` remains unchanged. This is the preferred pattern for production.
+- **Status polling:** Automate checks on `HTTPRoute.status.parents[].conditions` for `ResolvedRefs` before and after the change to catch resolution failures in CI/CD pipelines.
+- **Dual-port overlap:** During migration, run both ports simultaneously on the `Service` so existing route references remain valid while you roll out the update.
+- **Canary validation:** If using traffic splitting, verify each `backendRef` weight independently resolves before cutting over, since an invalid backend with non-zero weight silently drops its share of traffic in many implementations.
+
+---
+
+### Q: What is Gateway API's `BackendTLSPolicy`, how does it differ from terminating TLS at the Gateway listener, and what are the common misconfiguration pitfalls?
+
+**Model Answer:**
+
+`BackendTLSPolicy` (experimental channel) configures the Gateway data plane to re-encrypt traffic between itself and the backend `Service` — commonly called TLS origination or backend TLS. It is distinct from the Gateway listener's `certificateRefs`, which handle *client-to-gateway* TLS termination. With `BackendTLSPolicy` you specify a `targetRef` pointing to the backend `Service` and supply a `validation.caCertificateRefs` or `validation.wellKnownCACertificates` so the proxy can verify the backend's certificate. Common pitfalls:
+
+- **Policy not reconciled:** Implementations that do not yet support `BackendTLSPolicy` silently ignore it, leaving traffic unencrypted; always check implementation conformance tables before relying on it.
+- **Hostname mismatch:** The `validation.hostname` in the policy must match the SAN on the backend's certificate, not the Service DNS name, or TLS handshakes fail with certificate validation errors.
+- **CACert in wrong namespace:** The `ReferenceGrant` must permit the Gateway namespace to read the ConfigMap or Secret containing the CA cert from the backend's namespace, or resolution fails.
+- **Conflating mutual TLS:** `BackendTLSPolicy` handles server verification; client certificate presentation to the backend is a separate (often implementation-specific) concern not yet standardized in the API.
+- **Health check protocol mismatch:** After enabling backend TLS, any implementation-level health check probes must also switch to TLS, or the data plane marks backends unhealthy despite them serving traffic correctly.
+
+---
+
+### Q: A team reports that an `HTTPRoute` is correctly routing traffic, but after a cluster upgrade the route silently starts sending all traffic to one backend instead of splitting it 80/20 as configured. How do you diagnose and resolve this?
+
+**Model Answer:**
+
+This symptom — weight-based splitting drifting to a single backend — commonly has these root causes post-upgrade:
+
+1. **Implementation version regression:** The Gateway controller was upgraded alongside Kubernetes, introducing a bug in weight normalization. Check the controller's changelog and compare the version before and after the upgrade.
+2. **EndpointSlice API version change:** Kubernetes upgrades sometimes change `EndpointSlice` API behavior or garbage-collect old slices; if one backend's slice becomes empty the implementation may fall back to the only valid backend rather than returning errors.
+3. **CRD schema version drift:** Upgrading may install a newer CRD version that changes field semantics. Run `kubectl get httproute <name> -o yaml` and confirm `weight` fields are present and non-zero after the upgrade; some admission webhooks silently default omitted fields.
+4. **Diagnosis steps:** Check `HTTPRoute.status.parents[].conditions` for `ResolvedRefs` on each backend; use implementation-specific metrics (e.g., Envoy's `upstream_cx_total` per cluster) to confirm traffic distribution; enable access log sampling and inspect `x-envoy-upstream-service-time` or equivalent header to identify which upstream is responding.
+5. **Resolution:** Pin the Gateway controller to the previously working version, file a bug with a minimal reproduction, and add a synthetic traffic test (e.g., `hey` or `fortio`) to your post-upgrade validation suite that asserts split ratios within an acceptable tolerance before marking upgrades complete.
+
+---
+
+### Q: How do you think about observability instrumentation for Gateway API — what signals should you collect at the Gateway layer, and how do you correlate them with application-level traces?
+
+**Model Answer:**
+
+A production Gateway observability stack should collect signals across four dimensions:
+
+- **Metrics:** Request rate, error rate (4xx/5xx), latency histograms (p50/p95/p99), and active connections — all labelled by `gateway`, `listener`, `httproute`, and `namespace`. Implementations exposing Prometheus metrics (Envoy Gateway, Istio, NGINX Gateway Fabric) label these per-route; use recording rules to aggregate per-tenant in multi-tenant setups.
+- **Access logs:** Structured JSON logs including request method, URI, response code, upstream backend, latency, and — critically — the `x-request-id` or `traceparent` header so logs can be joined to distributed traces. Configure the implementation to propagate `traceparent` (W3C Trace Context) rather than relying on vendor-specific headers for portability.
+- **Distributed tracing:** Configure the Gateway to initiate a trace span for each inbound request (Zipkin/OTLP) and inject `traceparent` before forwarding to the backend. Applications must propagate this header through their internal calls, enabling end-to-end latency attribution from Gateway to leaf service.
+- **Gateway controller metrics:** Reconciliation latency, queue depth, and error counts from the controller are leading indicators of configuration propagation problems — a rising reconciliation error rate predicts imminent route misconfigurations before users are impacted.
+- **Correlation strategy:** Use a consistent `x-request-id` enforced at the Gateway (generated if absent, passed through if present), index it in both access logs and your trace backend, and build a runbook that starts at a user-reported error timestamp, queries access logs for the request ID, then pivots to the trace for root-cause attribution across service boundaries.

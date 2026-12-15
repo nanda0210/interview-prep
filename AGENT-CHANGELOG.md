@@ -1633,3 +1633,21 @@ _Committed & pushed: yes_
 - Describe a production incident where you would use `kubectl debug` or ephemeral containers to diagnose a Gateway API data-plane issue, and what would you look for?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-15 11:50:28
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8268 chars)
+- A production EKS cluster's AWS Load Balancer Controller is successfully provisioning Network Load Balancers, but target pods are intermittently receiving traffic even when they are not yet ready — health checks are passing prematurely. How do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes node affinity, taints, and tolerations at scale — ensuring teams don't accidentally schedule latency-sensitive workloads on batch nodes and batch workloads don't consume reserved capacity?
+- Behavioral — Your organization's EKS platform team has just experienced a significant security incident where a compromised pod exfiltrated AWS credentials by querying the EC2 instance metadata service (IMDSv1) on the node. How did you lead the remediation and what architectural changes did you make to prevent recurrence?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes disruption budgets (PodDisruptionBudgets) at scale — ensuring platform-driven voluntary disruptions like node upgrades and Karpenter consolidation never violate application availability contracts?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (7416 chars)
+- How does Gateway API's `HTTPRoute` handle the case where a backend `ServicePort` is changed (e.g., port 8080 renamed or renumbered to 9090), and what are the operational risks during the transition?
+- What is Gateway API's `BackendTLSPolicy`, how does it differ from terminating TLS at the Gateway listener, and what are the common misconfiguration pitfalls?
+- A team reports that an `HTTPRoute` is correctly routing traffic, but after a cluster upgrade the route silently starts sending all traffic to one backend instead of splitting it 80/20 as configured. How do you diagnose and resolve this?
+- How do you think about observability instrumentation for Gateway API — what signals should you collect at the Gateway layer, and how do you correlate them with application-level traces?
+
+_Committed & pushed: yes_
