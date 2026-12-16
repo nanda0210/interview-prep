@@ -3586,3 +3586,72 @@ A production Gateway observability stack should collect signals across four dime
 - **Distributed tracing:** Configure the Gateway to initiate a trace span for each inbound request (Zipkin/OTLP) and inject `traceparent` before forwarding to the backend. Applications must propagate this header through their internal calls, enabling end-to-end latency attribution from Gateway to leaf service.
 - **Gateway controller metrics:** Reconciliation latency, queue depth, and error counts from the controller are leading indicators of configuration propagation problems — a rising reconciliation error rate predicts imminent route misconfigurations before users are impacted.
 - **Correlation strategy:** Use a consistent `x-request-id` enforced at the Gateway (generated if absent, passed through if present), index it in both access logs and your trace backend, and build a runbook that starts at a user-reported error timestamp, queries access logs for the request ID, then pivots to the trace for root-cause attribution across service boundaries.
+
+
+---
+
+## 🗓️ Added 2026-12-16 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-16 07:17 -->
+
+### Q: How does Gateway API's `HTTPRoute` handle the `URLRewrite` filter's `hostname` field, and what are the interaction effects when combining hostname rewrite with backend `Service` hostname expectations (e.g., virtual hosting on the backend)?
+
+**Model Answer:**
+
+The `URLRewrite` filter's `hostname` field rewrites the HTTP `Host` header sent to the upstream backend, independent of the listener hostname used for client-facing routing. Key considerations:
+
+- **Use case:** Backends that perform virtual hosting (e.g., a legacy app expecting `Host: api.internal`) need the header rewritten even if clients connect via `Host: api.example.com`.
+- **Interaction with TLS backends:** If `BackendTLSPolicy` is configured, the rewritten hostname may also affect SNI during the upstream TLS handshake depending on implementation; always verify which field drives SNI.
+- **Combining with `URLRewrite.path`:** Both path and hostname rewrites can coexist in a single filter, but only one `URLRewrite` filter is permitted per rule; attempting a second causes an `InvalidFilter` condition.
+- **Weight-based splitting:** In a traffic-split rule with multiple backends and a `URLRewrite` filter, the rewrite applies to all backends equally — there is no per-backend hostname override at the `HTTPRoute` spec level (that requires implementation-specific policy).
+- **Debugging:** Mismatches surface as `421 Misdirected Request` or `404` from backends that reject unexpected `Host` values; use `kubectl exec` with `curl -v --header "Host: ..."` against the pod directly to isolate whether the issue is upstream or in the rewrite.
+
+---
+
+### Q: A team reports that an `HTTPRoute` with a `RequestMirror` filter is causing unexpected load spikes on the mirror backend. How do you diagnose the scope of mirroring and what are the operational guardrails you would put in place?
+
+**Model Answer:**
+
+`RequestMirror` sends a copy of every matched request to the specified backend asynchronously, which can easily double traffic to an unready service. Diagnosis and guardrails:
+
+- **Scope verification:** Confirm the mirror filter is applied at the correct rule level; a broad match (e.g., prefix `/`) mirrors all traffic, not just a sample. Gateway API (as of v1.0) has no native percentage-based mirroring — that is implementation-specific (e.g., Envoy's `RuntimeFractionalPercent`).
+- **Identify implementation extensions:** Check if your implementation supports a fractional mirror via `extensionRef` or policy attachment; if not, narrow the `HTTPRoute` match to limit scope.
+- **Mirror backend isolation:** The mirror backend should have its own `HorizontalPodAutoscaler` and resource limits sized for production-equivalent load, not staging capacity.
+- **Errors are silently dropped:** By spec, mirror responses are ignored — backend 5xx errors won't affect clients but will generate log noise and may mask systemic backend failure. Configure alerting on the mirror backend independently.
+- **Operational guardrail:** Apply a `BackendLBPolicy` or implementation-equivalent to cap connections to the mirror service, and use `Namespace`-scoped `ResourceQuota` to prevent runaway mirror load from starving the primary workload.
+
+---
+
+### Q: How do you reason about Gateway API's `GatewayClass` status `SupportedFeatures` field, and how should a platform team use it to gate which Gateway API capabilities are safe to offer to application teams?
+
+**Model Answer:**
+
+`GatewayClass.status.supportedFeatures` is a machine-readable list of `SupportedFeature` values (e.g., `HTTPRouteMethodMatching`, `HTTPRouteQueryParamMatching`, `SessionPersistence`) that the controller populates to declare which Extended and Experimental channel features are actually implemented:
+
+- **Why it matters:** Gateway API separates spec from implementation; a feature may be in the Standard channel but not implemented by every controller. Application teams writing `HTTPRoute` manifests against an unimplemented feature get silently broken behavior or an `Unsupported` condition rather than a schema validation error.
+- **Platform gating:** Treat `supportedFeatures` as the source of truth when writing internal platform documentation or admission webhooks. If `HTTPRouteSessionPersistence` is absent, block `sessionPersistence` fields in routes via OPA/Kyverno policy before teams discover the gap in production.
+- **Upgrade awareness:** After upgrading the Gateway controller, diff the `supportedFeatures` list; new additions may require policy updates, and removals indicate potential breaking changes for existing routes.
+- **Multi-implementation clusters:** In clusters running more than one `GatewayClass`, different `supportedFeatures` lists mean the same `HTTPRoute` manifest may behave differently depending on which class it targets — document this explicitly and enforce class selection via `parentRef` naming conventions.
+- **Conformance tests:** Run the upstream Gateway API conformance test suite against each `GatewayClass` in CI to independently verify the declared features match actual behavior.
+
+---
+
+### Q: Describe the trade-offs between using a single large `Gateway` with many listeners versus many small single-purpose `Gateway` objects, and how does this choice affect blast radius, cost, and operational complexity?
+
+**Model Answer:**
+
+This is a fundamental platform architecture decision with significant operational consequences:
+
+**Single large Gateway (consolidated):**
+- Fewer cloud load balancer objects → lower cost (each `Gateway` typically provisions one LB IP/ALB).
+- Configuration changes (e.g., adding a listener) risk triggering a full reload affecting all attached routes — higher blast radius during cert rotation or listener modification.
+- RBAC boundary is coarser; a team with `Gateway` write access controls all tenants' listener configuration unless `ReferenceGrant` and namespace isolation are carefully enforced.
+- Scaling the data plane means scaling for the aggregate peak across all tenants simultaneously.
+
+**Many small Gateways (dedicated per team/service):**
+- Blast radius is isolated — a misconfigured listener on one Gateway doesn't affect other teams.
+- Each `Gateway` = one LB in most implementations, so costs scale linearly; at dozens of gateways this becomes significant.
+- Independent scaling per gateway; a high-traffic tenant can scale its data plane without affecting others.
+- Operational overhead multiplies: certificate management, observability dashboards, and upgrade rollouts must be applied to N gateways.
+
+**Recommended middle ground:** Use one `Gateway` per tier (e.g., `external`, `internal`, `partner`) with `AllowedRoutes.namespaces` scoping routes per gateway, and delegate listener management to the platform team while allowing application teams only `HTTPRoute` write access. This balances cost, isolation, and operational surface area.

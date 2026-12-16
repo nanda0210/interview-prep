@@ -1651,3 +1651,21 @@ _Committed & pushed: yes_
 - How do you think about observability instrumentation for Gateway API — what signals should you collect at the Gateway layer, and how do you correlate them with application-level traces?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-16 07:17:55
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (7969 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes pod disruption and graceful shutdown guarantees — ensuring zero data loss during rolling deployments, node drains, and spot interruptions at scale?
+- A production EKS cluster's pods are failing AWS API calls with `RequestExpired` errors, but system clocks on worker nodes appear synchronized — what is your structured diagnostic and remediation approach?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes observability standards — ensuring every workload exposes structured metrics, traces, and logs in a consistent, actionable way across dozens of teams?
+- Behavioral — Your organization's EKS platform team is blamed after a downstream application team deploys a misconfigured workload that exhausts cluster node capacity, causing cascading failures across unrelated tenants. How do you lead the response and prevent recurrence?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (6971 chars)
+- How does Gateway API's `HTTPRoute` handle the `URLRewrite` filter's `hostname` field, and what are the interaction effects when combining hostname rewrite with backend `Service` hostname expectations (e.g., virtual hosting on the backend)?
+- A team reports that an `HTTPRoute` with a `RequestMirror` filter is causing unexpected load spikes on the mirror backend. How do you diagnose the scope of mirroring and what are the operational guardrails you would put in place?
+- How do you reason about Gateway API's `GatewayClass` status `SupportedFeatures` field, and how should a platform team use it to gate which Gateway API capabilities are safe to offer to application teams?
+- Describe the trade-offs between using a single large `Gateway` with many listeners versus many small single-purpose `Gateway` objects, and how does this choice affect blast radius, cost, and operational complexity?
+
+_Committed & pushed: yes_

@@ -8288,3 +8288,73 @@ I start by separating capacity planning into two concerns: **node-level compute 
 - **Karpenter disruption budget alignment**: Configure Karpenter `NodePool` disruption budgets (`disruption.budgets`) in the NodePool spec to cap the number of nodes being consolidated simultaneously. This provides a cluster-level governor so a large consolidation wave doesn't trigger mass evictions that overwhelm application PDBs.
 - **Rolling upgrade sequencing**: During cluster upgrades (managed node group rolling updates or Karpenter node replacement), use `kubectl drain --pod-eviction-timeout` with retry loops and monitor `kubectl get pdb -A` for `ALLOWED DISRUPTIONS: 0` signals. Automate this in the upgrade pipeline to pause drain if PDB budget is exhausted and retry after the application scales back up.
 - **
+
+
+---
+
+## 🗓️ Added 2026-12-16 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-16 07:17 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes pod disruption and graceful shutdown guarantees — ensuring zero data loss during rolling deployments, node drains, and spot interruptions at scale?
+
+**Model Answer:**
+
+Graceful shutdown must be enforced at multiple layers simultaneously:
+
+- **`terminationGracePeriodSeconds`** must be set generously enough to cover the longest in-flight request or transaction; pair this with a `preStop` hook (usually a short `sleep`) to absorb the race between the pod being removed from `Endpoints` and the load balancer propagating that removal.
+- **`PodDisruptionBudgets`** must enforce a `minAvailable` or `maxUnavailable` that reflects actual availability requirements, and GitOps pipelines must validate PDB presence before workload promotion.
+- For **Spot interruptions**, use the AWS Node Termination Handler (NTH) or Karpenter's native interruption handling to cordon and drain nodes within the 2-minute notice window; pair with Karpenter's `terminationGracePeriod` on `NodePool` to cap drain time.
+- **`lifecycle.preStop`** combined with connection draining on the ALB/NLB (deregistration delay tuned to match the app's shutdown time) prevents in-flight requests from being dropped.
+- Stateful workloads additionally require that application code explicitly flushes state (e.g., Kafka consumer `commitSync`, DB transaction rollback) inside the SIGTERM handler before the process exits.
+- Enforce these requirements via OPA/Gatekeeper or Kyverno policies that reject Deployments missing a `preStop` hook or lacking a matching PDB.
+- Chaos engineering (e.g., periodic forced node drains in staging with Chaos Mesh or AWS FIS) validates the full shutdown path regularly.
+
+---
+
+### Q: A production EKS cluster's pods are failing AWS API calls with `RequestExpired` errors, but system clocks on worker nodes appear synchronized — what is your structured diagnostic and remediation approach?
+
+**Model Answer:**
+
+`RequestExpired` from AWS APIs means the request timestamp is outside the ±5-minute skew window. Even if `timedatectl` shows NTP sync on the node, the issue may be elsewhere:
+
+1. **Container-level clock skew**: The pod's clock derives from the node kernel; if the node was hibernated or live-migrated (rare in EC2 but can occur with certain AMIs), the system clock may have drifted between NTP sync cycles — check `chronyc tracking` or `ntpstat` on the node directly.
+2. **IRSA token timestamp**: Verify whether the error originates from token expiry rather than clock skew — check `aws sts get-caller-identity` manually from inside the pod with the mounted token; a JWT decode of the projected token reveals `exp` and `iat`.
+3. **STS regional endpoint**: If pods call the global STS endpoint (`sts.amazonaws.com`) across regions, latency can cause apparent skew — enforce regional STS endpoints via `AWS_STS_REGIONAL_ENDPOINTS=regional` environment variable.
+4. **NTP source reachability**: EC2 instances should use the Amazon Time Sync Service (`169.254.169.123`); if a custom AMI or restrictive security group blocks UDP 123, chrony falls back to a stale source — verify with `chronyc sources`.
+5. **Remediation**: Restart `chronyd`/`ntpd` on affected nodes, force an immediate sync (`chronyc makestep`), and add a node health check in Karpenter or a DaemonSet-based monitor that alerts when drift exceeds 30 seconds.
+6. **Prevention**: Bake NTP validation into the node AMI bootstrap script and enforce the Amazon Time Sync Service in launch templates; add a CloudWatch alarm on EC2's `ClockErrorBound` metric where available.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes observability standards — ensuring every workload exposes structured metrics, traces, and logs in a consistent, actionable way across dozens of teams?
+
+**Model Answer:**
+
+Observability must be a platform contract, not a team convention:
+
+- **Metrics**: Deploy the AWS Distro for OpenTelemetry (ADOT) Operator cluster-wide; require all workloads to expose a `/metrics` Prometheus endpoint on a known port, enforced via a Kyverno policy that rejects Deployments missing the `prometheus.io/scrape: "true"` annotation and the matching `containerPort`.
+- **Traces**: Mandate OTLP trace export via a sidecar or in-process SDK to a central ADOT Collector DaemonSet that fans out to AWS X-Ray and/or a managed Jaeger backend; enforce trace context propagation (W3C TraceContext headers) through API gateway and service mesh policies.
+- **Logs**: Require structured JSON logging to stdout/stderr (enforced by linting Dockerfiles and failing CI if the entrypoint writes unstructured text); a Fluent Bit DaemonSet ships logs to CloudWatch Logs with consistent field enrichment (cluster, namespace, pod, app version).
+- **Golden signals dashboards**: Provide a Grafana dashboard template (Kubernetes ConfigMap) that every team inherits via GitOps; teams extend but cannot remove the standard panels covering error rate, latency p50/p99, saturation, and traffic.
+- **SLO enforcement**: Use Pyrra or Sloth to generate Prometheus alerting rules from SLO definitions stored in Git; PR reviews gate SLO changes, ensuring teams cannot silently lower availability targets.
+- **Cardinality governance**: Enforce label cardinality limits via ADOT Collector's `filter` processor; a weekly Athena query over CloudWatch Metrics Insights identifies namespaces exceeding cardinality budgets.
+- **Maturity gate**: Include an observability checklist in the team onboarding pipeline — services that fail the checklist cannot be promoted to production namespaces.
+
+---
+
+### Q: Behavioral — Your organization's EKS platform team is blamed after a downstream application team deploys a misconfigured workload that exhausts cluster node capacity, causing cascading failures across unrelated tenants. How do you lead the response and prevent recurrence?
+
+**Model Answer:**
+
+**Immediate response**: Convene a blameless incident call; isolate the offending namespace by applying a `ResourceQuota` cap and `LimitRange` via kubectl immediately, then work with the application team to scale down or right-size their workload to restore capacity for affected tenants. Communicate a clear timeline to impacted teams throughout.
+
+**Root cause**: The post-incident review should trace the failure to a gap in admission control — no ResourceQuota existed on the namespace, and there was no capacity reservation or fairness mechanism preventing one team from consuming the shared resource pool.
+
+**Structural remediation**:
+- **Mandatory ResourceQuota and LimitRange**: All new namespaces must be bootstrapped with both via the GitOps onboarding pipeline; Kyverno or Gatekeeper blocks namespace creation without them.
+- **Namespace-scoped ResourceQuotas scoped to real baselines**: Quotas are derived from capacity planning data, not set arbitrarily large; teams must submit a formal resource request to increase quota (reviewed by the platform team).
+- **Karpenter NodePool isolation**: High-risk or burst workloads are directed to a dedicated NodePool via `nodeClassRef` and taints, preventing blast radius from reaching general-purpose nodes.
+- **Capacity alerting**: CloudWatch alarms on cluster-wide allocatable CPU/memory at 70% threshold trigger early platform team review before saturation.
+- **Platform SLA clarification**: Publish a clear platform responsibility model — the platform team owns the control plane and admission guardrails, but application teams own their workload resource declarations; this organizational clarity prevents future blame misattribution.
+- **Behavioral outcome**: The incident is documented as a shared learning; the application team is not blamed, but becomes a co-owner of the new quota review process, turning a failure into a governance improvement.
