@@ -1669,3 +1669,21 @@ _Committed & pushed: yes_
 - Describe the trade-offs between using a single large `Gateway` with many listeners versus many small single-purpose `Gateway` objects, and how does this choice affect blast radius, cost, and operational complexity?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-16 22:30:36
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8610 chars)
+- A production EKS cluster's pods are successfully scheduled and running, but intermittently losing connectivity to the Kubernetes API server mid-request — clients see `connection reset by peer` or `EOF` errors, and the control plane health endpoint returns healthy. How do you diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes init container and sidecar container lifecycle safety at scale — ensuring dependency ordering, resource accounting, and graceful shutdown are correct across hundreds of teams?
+- Behavioral — Your organization's EKS platform team has just completed a major Kubernetes version upgrade across a 40-cluster fleet, and three days later a critical internal service team reports a 15% latency regression they attribute to the upgrade. How do you handle this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes webhook (MutatingWebhookConfiguration and ValidatingWebhookConfiguration) operational safety — ensuring webhooks don't become a single point of failure for the entire cluster?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (5967 chars)
+- How does Gateway API's `HTTPRoute` handle the case where no rules match an incoming request, and how should platform teams configure and communicate this "default backend" behavior?
+- A team reports that an `HTTPRoute` using `ExtensionRef` filters works in one cluster but silently does nothing in another running a different Gateway implementation. How do you diagnose and prevent this class of portability failure?
+- How do you reason about and configure Gateway API for a high-availability active-active multi-region setup, and what are the failure modes specific to Gateway resources during region failover?
+- A security team requires that all HTTP (port 80) traffic be redirected to HTTPS (port 443) at the Gateway layer, with no application team able to override this. How do you implement and enforce this in Gateway API?
+
+_Committed & pushed: yes_

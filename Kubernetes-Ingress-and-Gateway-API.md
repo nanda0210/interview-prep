@@ -3655,3 +3655,58 @@ This is a fundamental platform architecture decision with significant operationa
 - Operational overhead multiplies: certificate management, observability dashboards, and upgrade rollouts must be applied to N gateways.
 
 **Recommended middle ground:** Use one `Gateway` per tier (e.g., `external`, `internal`, `partner`) with `AllowedRoutes.namespaces` scoping routes per gateway, and delegate listener management to the platform team while allowing application teams only `HTTPRoute` write access. This balances cost, isolation, and operational surface area.
+
+
+---
+
+## 🗓️ Added 2026-12-16 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-16 22:30 -->
+
+### Q: How does Gateway API's `HTTPRoute` handle the case where no rules match an incoming request, and how should platform teams configure and communicate this "default backend" behavior?
+
+When no rule in an `HTTPRoute` matches, the behavior is implementation-defined: most implementations return a `404` or `502`, but this is **not mandated by the spec**. Gateway API deliberately omits a first-class `defaultBackend` field (unlike `Ingress`), so teams must be explicit. Key points:
+
+- Add a catch-all rule at the **lowest priority** (last rule, path prefix `/`, no other matchers) pointing to a dedicated "404 handler" backend service.
+- Distinguish between "no matching `HTTPRoute` for this listener" (returns implementation default, often `404`) and "matching route but no matching rule" (same, but under your control if you add a catch-all).
+- Document per-implementation behavior clearly; NGINX-based implementations often return `404`, Envoy-based ones may return `502` depending on cluster health.
+- In multi-tenant clusters, missing catch-all rules can accidentally expose implementation error pages with version fingerprints — a security concern worth flagging in audits.
+- Test this boundary explicitly in CI by sending requests with non-matching paths and asserting the status code and response body.
+
+---
+
+### Q: A team reports that an `HTTPRoute` using `ExtensionRef` filters works in one cluster but silently does nothing in another running a different Gateway implementation. How do you diagnose and prevent this class of portability failure?
+
+`ExtensionRef` filters are implementation-specific and have no cross-implementation portability guarantee. Diagnosis and prevention steps:
+
+- **Check route status conditions**: a conformant implementation must set `ResolvedRefs` condition to `False` with reason `InvalidFilter` if an `ExtensionRef` is unsupported. If it silently ignores it, that is a bug in the implementation — file an issue.
+- Confirm the target implementation actually registers the custom filter type by checking its CRD list or documentation; absence of the backing CRD often means the filter is quietly dropped.
+- Use `kubectl get httproute <name> -o yaml` and inspect `.status.parents[].conditions` on both clusters — the status diff will usually reveal the problem.
+- **Prevention**: document which filters are `core`, `extended`, or `implementation-specific` per the conformance tiers; block `ExtensionRef` usage in policy (OPA/Kyverno) unless the cluster is known to support it.
+- For portability-critical routes, prefer `core` and `extended` filter types only and abstract implementation-specific behavior into separate `HTTPRoute` objects gated by cluster labels in your GitOps pipeline.
+
+---
+
+### Q: How do you reason about and configure Gateway API for a high-availability active-active multi-region setup, and what are the failure modes specific to Gateway resources during region failover?
+
+Multi-region HA with Gateway API requires treating the data plane and control plane separately:
+
+- **Data plane**: each region runs independent `Gateway` and `GatewayClass` resources; global load balancing (AWS Global Accelerator, GCP GCLB, Cloudflare) distributes traffic at the DNS/anycast layer — Gateway API has no native multi-region primitive.
+- **Config parity**: `HTTPRoute`, `ReferenceGrant`, and policy resources must be kept in sync across regions, typically via a GitOps tool with per-cluster overlays; drift causes asymmetric routing behavior during failover.
+- **Certificate management**: `certificateRefs` must point to Secrets that exist in every region; a common failure is cert-manager issuing certificates only in the primary region, causing TLS handshake failures on failover.
+- **Failover failure modes**: if the `GatewayClass` controller is unavailable during failover (e.g., controller pod not scheduled), the existing data-plane config is usually preserved (implementations should be "fail-static"), but no new route changes will take effect — validate this behavior per implementation.
+- **Health signaling**: Gateway status conditions (`Programmed`, `Ready`) reflect only local cluster state; use synthetic monitoring probes per region, not cross-region status polling.
+- During a failover drill, test that wildcard listener hostnames and `ReferenceGrant` objects are present in the failover region before cutting traffic.
+
+---
+
+### Q: A security team requires that all HTTP (port 80) traffic be redirected to HTTPS (port 443) at the Gateway layer, with no application team able to override this. How do you implement and enforce this in Gateway API?
+
+The canonical approach is to handle the redirect at the `Gateway`/infrastructure layer, not in individual `HTTPRoute` objects:
+
+- Define a `Gateway` with **two listeners**: one on port 80 (`protocol: HTTP`) and one on port 443 (`protocol: HTTPS` with `certificateRefs`).
+- Attach a **platform-owned `HTTPRoute`** to the port-80 listener with a catch-all path match and a `RequestRedirect` filter (`scheme: https`, `statusCode: 301`). Set `AllowedRoutes` on the port-80 listener to restrict it to a **specific namespace** (e.g., `gateway-system`) so application teams cannot attach their own routes there.
+- Application team `HTTPRoute` objects target only the port-443 listener via `parentRef.sectionName`; the port-80 listener's `AllowedRoutes.namespaces.from: Same` or a labeled namespace selector prevents tenant routes from bypassing the redirect.
+- Enforce with **Kyverno or OPA**: reject any `HTTPRoute` whose `parentRef` points to the port-80 listener section from non-platform namespaces.
+- Validate in CI/CD pipelines that no `HTTPRoute` in tenant namespaces references the HTTP listener name.
+- Audit periodically: `kubectl get httproutes -A -o json | jq` to find routes whose `parentRef.sectionName` matches the HTTP listener across all namespaces.

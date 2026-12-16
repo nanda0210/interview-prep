@@ -8358,3 +8358,98 @@ Observability must be a platform contract, not a team convention:
 - **Capacity alerting**: CloudWatch alarms on cluster-wide allocatable CPU/memory at 70% threshold trigger early platform team review before saturation.
 - **Platform SLA clarification**: Publish a clear platform responsibility model — the platform team owns the control plane and admission guardrails, but application teams own their workload resource declarations; this organizational clarity prevents future blame misattribution.
 - **Behavioral outcome**: The incident is documented as a shared learning; the application team is not blamed, but becomes a co-owner of the new quota review process, turning a failure into a governance improvement.
+
+
+---
+
+## 🗓️ Added 2026-12-16 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-16 22:30 -->
+
+### Q: A production EKS cluster's pods are successfully scheduled and running, but intermittently losing connectivity to the Kubernetes API server mid-request — clients see `connection reset by peer` or `EOF` errors, and the control plane health endpoint returns healthy. How do you diagnose and resolve this?
+
+**Model Answer:**
+
+This pattern — healthy control plane but intermittent mid-connection drops — almost always points to the **NLB in front of the EKS API server**, the **kube-apiserver pod restarts**, or **kernel-level TCP connection tracking exhaustion** on worker nodes.
+
+**Diagnosis steps:**
+
+- Check CloudWatch Container Insights and EKS control plane logs (`kube-apiserver` audit logs) for `connection refused`, `context canceled`, or pod restart events on the managed control plane side.
+- Inspect the EKS-managed NLB: NLBs with idle timeout mismatches will silently drop established TCP connections after 350 seconds; long-lived `kubectl exec`, `watch`, or webhook calls are most affected.
+- On worker nodes, run `conntrack -S` and check `/proc/sys/net/netfilter/nf_conntrack_count` vs `nf_conntrack_max`. Conntrack table exhaustion causes the kernel to silently drop packets on existing connections.
+- Review VPC Flow Logs for RST packets originating from the ENI attached to the NLB target, which would confirm NLB-side drops rather than application-side drops.
+
+**Remediation:**
+
+- For conntrack exhaustion: increase `nf_conntrack_max` via a DaemonSet-applied sysctl or use a custom AMI; also consider enabling `--disable-conntrack-invalid` on kube-proxy.
+- For NLB idle timeout: configure long-lived clients (e.g., controllers, CI agents) to use keep-alives and reconnect logic; consider enabling `TCP keepalive` at the OS level (`net.ipv4.tcp_keepalive_time`).
+- If kube-apiserver pods are restarting due to control plane scaling events, spread load with client-side retry/backoff and ensure in-cluster clients use leader election to avoid thundering-herd reconnects.
+- Implement CloudWatch alarms on the `APIServer.RequestCount` and custom conntrack metrics via a Node Exporter DaemonSet so this is caught before it becomes an outage.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes init container and sidecar container lifecycle safety at scale — ensuring dependency ordering, resource accounting, and graceful shutdown are correct across hundreds of teams?
+
+**Model Answer:**
+
+Init containers and sidecars introduce subtle correctness and resource accounting bugs that surface under load or during upgrades, so the platform must enforce standards proactively.
+
+**Dependency ordering and correctness:**
+- Enforce via OPA/Gatekeeper or Kyverno policies that init containers for dependency checks (e.g., DB readiness, secret availability) use `waitForIt`-style probes rather than hard sleeps, and have explicit `failureThreshold` defined.
+- For native sidecar containers (Kubernetes 1.29+ `restartPolicy: Always` on init containers), publish platform-wide guidance and migrate teams systematically, as native sidecars solve the Job completion deadlock problem where Istio/Envoy sidecars previously prevented Job pods from exiting.
+
+**Resource accounting:**
+- Educate teams that init container resources are **not** additive but are `max(initContainers, sum(containers))` for scheduling; a misconfigured heavy init container can cause unexpected `Pending` states even though running containers would fit.
+- Admission webhooks should warn or block when init container resource requests exceed a threshold relative to main container requests without a documented justification annotation.
+
+**Graceful shutdown and sidecar ordering:**
+- The historical problem: sidecars (e.g., Envoy) terminate before the main container finishes, cutting off in-flight requests. Enforce `preStop` hooks with appropriate sleep durations on sidecar containers and validate these are present via policy.
+- For service mesh sidecars specifically, configure `terminationDrainDuration` at the mesh level and ensure pods have `terminationGracePeriodSeconds` set higher than the drain window.
+
+**Governance and visibility:**
+- Include init container and sidecar resource usage in cost attribution dashboards (Kubecost or OpenCost), since init container CPU bursts show up in node utilization but not in per-workload metrics without custom instrumentation.
+- Provide a curated sidecar catalog (log shippers, secret injectors, proxies) with pre-validated lifecycle configurations that teams consume rather than build themselves.
+
+---
+
+### Q: Behavioral — Your organization's EKS platform team has just completed a major Kubernetes version upgrade across a 40-cluster fleet, and three days later a critical internal service team reports a 15% latency regression they attribute to the upgrade. How do you handle this?
+
+**Model Answer:**
+
+**Immediate response:**
+- Acknowledge the report quickly and assign a named incident owner from the platform team; avoid being defensive — the team's experience is real even if root cause is unclear.
+- Ask the service team to share latency percentile data (p50/p99/p999), time of regression onset, and whether it correlates precisely with the upgrade window or appeared gradually — this immediately narrows the hypothesis space.
+
+**Technical investigation:**
+- Compare Kubernetes changelogs between versions for anything affecting the data plane: CNI behavior changes, kube-proxy iptables/IPVS mode changes, default resource limit changes, or scheduler scoring algorithm updates that could shift pod placement.
+- Check if the regression correlates with pod rescheduling onto different node types (Karpenter provisioner changes during upgrade), new node AMIs with different kernel TCP stack settings, or CoreDNS version bumps that changed caching behavior.
+- Review VPC CNI and kube-proxy changelogs separately — EKS add-on upgrades often accompany cluster upgrades and are a common overlooked cause.
+
+**Accountability and communication:**
+- If the platform team's upgrade caused the regression (e.g., a default flag change), own it fully, provide a rollback or mitigation path, and offer engineering support to the affected team.
+- If root cause is ambiguous or multi-causal, establish a joint war room with the service team rather than trading tickets — shared investigation builds trust and usually resolves faster.
+
+**Prevention:**
+- Formalize a post-upgrade canary period (72 hours minimum) with explicit SLO monitoring for affected services, and require service teams to sign off on a lightweight "latency baseline" before the upgrade window closes.
+- Document the regression and its resolution in the platform's upgrade runbook as a known risk pattern for future major version upgrades.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes webhook (MutatingWebhookConfiguration and ValidatingWebhookConfiguration) operational safety — ensuring webhooks don't become a single point of failure for the entire cluster?
+
+**Model Answer:**
+
+Webhooks are one of the highest-risk cluster-wide failure modes: a misconfigured or unavailable webhook with `failurePolicy: Fail` can prevent **all** pod scheduling across the cluster, including platform-critical components.
+
+**Failure policy governance:**
+- Enforce via a meta-admission policy (a lightweight always-on validating webhook or OPA policy on webhook object creation itself) that blocks any webhook registration with `failurePolicy: Fail` unless the webhook's `namespaceSelector` explicitly excludes `kube-system` and the platform's own tooling namespaces.
+- Require all tenant-registered webhooks to use `failurePolicy: Ignore` by default, with `Fail` allowed only after a formal review and risk sign-off.
+
+**Availability and performance:**
+- Require webhook backends to run with a minimum of 2 replicas, PodAntiAffinity across zones, and a `PodDisruptionBudget` of `minAvailable: 1`.
+- Set `timeoutSeconds` conservatively (3-5 seconds maximum) on all webhooks; the default of 10 seconds means a slow webhook can delay pod admission queue-wide.
+- Webhooks must be deployed on nodes with a taint/toleration that makes them immune to workload-driven eviction (e.g., platform node group with high priority class).
+
+**Scoping and blast radius:**
+- Enforce narrow `objectSelector` and `namespaceSelector` on every webhook — a webhook intended for one team's namespace must not match cluster-wide resources.
+- Regularly audit `kubectl get
