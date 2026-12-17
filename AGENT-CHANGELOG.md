@@ -1687,3 +1687,21 @@ _Committed & pushed: yes_
 - A security team requires that all HTTP (port 80) traffic be redirected to HTTPS (port 443) at the Gateway layer, with no application team able to override this. How do you implement and enforce this in Gateway API?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-17 19:31:35
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (7653 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes resource quota and LimitRange policies at scale — ensuring teams cannot starve shared infrastructure while still allowing burst capacity?
+- A production EKS cluster's AWS Load Balancer Controller suddenly stops reconciling Ingress objects — existing ALBs continue to serve traffic, but new Ingresses remain in a pending state with no ALB provisioned. How do you diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes graceful node shutdown and instance interruption handling — ensuring pods on spot or on-demand nodes drain safely before the underlying EC2 instance terminates?
+- Behavioral — Your EKS platform team delivers infrastructure reliably, but application teams consistently complain that the platform is a "black box" — they can't understand why their pods are pending, why costs are high, or why deployments fail. How do you close this transparency gap?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (7067 chars)
+- How does Gateway API's `HTTPRoute` interact with Kubernetes `NetworkPolicy`, and what are the common misconfigurations that cause traffic to be blocked at the pod level even when the Gateway route is correctly configured?
+- What is the purpose of Gateway API's `HTTPRoute` `hostnames` field, and what are the precise precedence rules when multiple HTTPRoutes claim overlapping or identical hostnames on the same listener?
+- A team has migrated from NGINX Ingress to a Gateway API implementation and reports that their `rewrite-target` annotation behavior no longer works. How do you diagnose this and what is the correct Gateway API equivalent?
+- How do you reason about and configure Gateway API for a zero-downtime rolling upgrade of the Gateway controller itself (not the application), and what are the failure modes to watch for?
+
+_Committed & pushed: yes_

@@ -3710,3 +3710,70 @@ The canonical approach is to handle the redirect at the `Gateway`/infrastructure
 - Enforce with **Kyverno or OPA**: reject any `HTTPRoute` whose `parentRef` points to the port-80 listener section from non-platform namespaces.
 - Validate in CI/CD pipelines that no `HTTPRoute` in tenant namespaces references the HTTP listener name.
 - Audit periodically: `kubectl get httproutes -A -o json | jq` to find routes whose `parentRef.sectionName` matches the HTTP listener across all namespaces.
+
+
+---
+
+## 🗓️ Added 2026-12-17 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-17 19:31 -->
+
+### Q: How does Gateway API's `HTTPRoute` interact with Kubernetes `NetworkPolicy`, and what are the common misconfigurations that cause traffic to be blocked at the pod level even when the Gateway route is correctly configured?
+
+**Model Answer:**
+
+`HTTPRoute` and `NetworkPolicy` operate at completely different layers — `HTTPRoute` is a Layer 7 routing construct handled by the Gateway data plane, while `NetworkPolicy` is enforced by the CNI plugin at the network (L3/L4) level. A common misconfiguration is correctly configuring the `HTTPRoute` but forgetting that `NetworkPolicy` must permit ingress traffic from the Gateway's data-plane pods (e.g., the Envoy or NGINX pods) to the backend application pods.
+
+Key points:
+- **Gateway pod identity:** You must allow traffic from the namespace and/or pod selector of the proxy pods (e.g., `app: envoy`) to backend pods on the correct port; using namespace-selector policies is cleaner when the Gateway lives in its own namespace.
+- **Health-check traffic:** Readiness/liveness probes from the kubelet bypass `NetworkPolicy`, but the Gateway's active health checks do not — forgetting this causes backends to appear unhealthy.
+- **DNS and control-plane traffic:** If your CNI enforces egress `NetworkPolicy`, the Gateway pods themselves need egress access to the Kubernetes API server for `EndpointSlice` watches.
+- **Debugging approach:** Use `kubectl exec` into the Gateway proxy pod to `curl` the backend directly; if that succeeds but traffic from outside fails, the issue is upstream (listener/routing); if it fails, `NetworkPolicy` or service misconfiguration is likely.
+- **Cilium/Calico audit:** Tools like `cilium monitor` or `calicoctl` can trace dropped packets with the specific policy rule responsible, which is far faster than bisecting YAML.
+
+---
+
+### Q: What is the purpose of Gateway API's `HTTPRoute` `hostnames` field, and what are the precise precedence rules when multiple HTTPRoutes claim overlapping or identical hostnames on the same listener?
+
+**Model Answer:**
+
+The `hostnames` field on `HTTPRoute` restricts which `Host` header values trigger that route; if omitted, the route matches all hostnames permitted by the parent listener. The Gateway controller validates that the claimed hostnames are a subset of the listener's `hostname` (wildcard expansion applies — a listener with `*.example.com` can be claimed by a route for `api.example.com`).
+
+**Precedence rules when routes conflict:**
+1. **More-specific hostname wins:** `api.example.com` takes precedence over `*.example.com` for a request to `api.example.com`.
+2. **Tie-breaking within the same specificity:** The route with the more-specific `matches` rule wins (longer path prefix, exact vs. prefix, etc.).
+3. **Creation timestamp as last resort:** If two routes are genuinely identical in specificity, the older route (by `creationTimestamp`) wins; the newer route's status will reflect a `RouteReasonHostnameConflict` or similar condition.
+4. **Partial acceptance:** Implementations must accept the non-conflicting rules of a partially conflicting route and reject only the conflicting ones — they should not silently drop the entire `HTTPRoute`.
+
+Operational implication: in a multi-tenant cluster, platform teams should monitor `HTTPRoute` status conditions for `Accepted: False` with conflict reasons, and use `AllowedRoutes` namespace restrictions to prevent tenants from claiming each other's hostnames.
+
+---
+
+### Q: A team has migrated from NGINX Ingress to a Gateway API implementation and reports that their `rewrite-target` annotation behavior no longer works. How do you diagnose this and what is the correct Gateway API equivalent?
+
+**Model Answer:**
+
+The NGINX Ingress `nginx.ingress.kubernetes.io/rewrite-target` annotation rewrites the matched path (or capture group) before forwarding to the backend. In Gateway API, this is replaced by the `URLRewrite` filter with either `path.type: ReplacePrefixMatch` or `path.type: ReplaceFullPath` on an `HTTPRoute` rule.
+
+**Diagnosis steps:**
+1. Check the `HTTPRoute` status conditions — if `URLRewrite` is not supported by the implementation, it will appear as `ResolvedRefs: False` or the filter will be ignored silently.
+2. Confirm the implementation supports `URLRewrite` (it's Standard channel but not all implementations expose it identically).
+3. Test with `curl -v` to inspect the `X-Forwarded-Uri` or equivalent header the backend receives to verify the rewrite is applied.
+
+**Common migration pitfall — capture groups:** NGINX's `rewrite-target: /$1` with a regex capture group has no direct equivalent in core Gateway API. The standard `ReplacePrefixMatch` strips only the matched prefix; arbitrary regex rewriting requires an `ExtensionRef` filter specific to the implementation (e.g., Envoy's `RegexRewrite`). Teams that relied heavily on regex rewrites need to either refactor path structures or use implementation-specific extensions, which reintroduces portability concerns. Document these implementation-specific filters explicitly so the dependency is visible during future migrations.
+
+---
+
+### Q: How do you reason about and configure Gateway API for a zero-downtime rolling upgrade of the Gateway controller itself (not the application), and what are the failure modes to watch for?
+
+**Model Answer:**
+
+Upgrading a Gateway controller (e.g., from Envoy Gateway 1.0 to 1.1) is high-risk because the controller manages the data-plane lifecycle. The key principle is to decouple control-plane and data-plane upgrades where the implementation supports it.
+
+**Strategy:**
+- **Check CRD compatibility first:** Gateway API CRD versions must be compatible with the new controller version; upgrading CRDs before the controller (or vice versa) can cause the controller to reject existing resources. Follow the implementation's documented CRD upgrade order.
+- **Use PodDisruptionBudgets on data-plane pods:** Even if the controller rolls, existing proxy pods should keep serving traffic. Confirm that the controller's upgrade does not force-replace data-plane pods.
+- **Canary the controller itself:** If the implementation supports it, run the new controller version as a second deployment targeting a non-production `GatewayClass` first, validate behavior, then switch the production `GatewayClass` `controllerName`.
+- **Watch for config reconciliation storms:** On controller restart, it re-syncs all `HTTPRoute` and `Gateway` objects; in clusters with hundreds of routes this can briefly spike API server load and cause proxy reloads.
+- **Status field regression:** After upgrade, audit `HTTPRoute` and `Gateway` status conditions for any conditions that changed from `True` to `False` or new `Reason` values — these indicate behavioral changes the new version handles differently.
+- **Rollback plan:** Because CRD upgrades are often not reversible, snapshot etcd or test in a staging cluster with production-representative route counts before upgrading production.

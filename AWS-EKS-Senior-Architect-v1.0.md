@@ -8453,3 +8453,68 @@ Webhooks are one of the highest-risk cluster-wide failure modes: a misconfigured
 **Scoping and blast radius:**
 - Enforce narrow `objectSelector` and `namespaceSelector` on every webhook — a webhook intended for one team's namespace must not match cluster-wide resources.
 - Regularly audit `kubectl get
+
+
+---
+
+## 🗓️ Added 2026-12-17 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-17 19:30 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes resource quota and LimitRange policies at scale — ensuring teams cannot starve shared infrastructure while still allowing burst capacity?
+
+**Key points an interviewer wants to hear:**
+
+- **Namespace-scoped ResourceQuota** objects cap aggregate CPU, memory, object counts (Pods, Services, PVCs, Secrets) per team namespace; quotas are provisioned by the platform team as part of tenant onboarding and stored in Git, applied via GitOps.
+- **LimitRange** objects set default requests/limits and min/max bounds per container so that teams that omit resource fields still land within safe defaults; this closes the "no-request = best-effort → OOM" gap.
+- **Tiered quota profiles** (small / medium / large tenant) reduce per-team negotiation overhead while still allowing a formal quota-increase request process backed by capacity data.
+- Use **Karpenter NodePool `limits`** to cap total vCPU/memory the provisioner can allocate per pool, preventing a single team from accidentally triggering unbounded scale-out.
+- Monitor quota utilization with **`kube-state-metrics` → Prometheus** (`kube_resourcequota_used / kube_resourcequota_hard`); alert when utilization exceeds 80% so teams can request increases before hitting walls.
+- For burst scenarios, consider **`ResourceQuota` with `scopeSelector: priorityClass=burst`** to allow temporary over-quota for time-boxed jobs without raising the baseline limit.
+- Enforce via **MutatingWebhook** that rejects namespace creation without an associated ResourceQuota and LimitRange, making policy a hard onboarding gate rather than a soft recommendation.
+
+---
+
+### Q: A production EKS cluster's AWS Load Balancer Controller suddenly stops reconciling Ingress objects — existing ALBs continue to serve traffic, but new Ingresses remain in a pending state with no ALB provisioned. How do you diagnose and resolve this?
+
+**Diagnosis steps:**
+
+1. **Controller pod health** — `kubectl logs -n kube-system deployment/aws-load-balancer-controller`; look for `leader election lost`, webhook errors, or AWS API throttling (`RequestLimitExceeded`).
+2. **IRSA permissions** — verify the controller's service account still has the correct IAM role annotation and that the role's policy includes all required `elasticloadbalancing:*`, `ec2:Describe*`, and `wafv2:*` actions; role detachment after a Terraform run is a common cause.
+3. **Webhook availability** — the controller registers a `ValidatingWebhookConfiguration`; if the controller pod is unhealthy, the webhook call times out and Ingress admission is blocked. Check `kubectl get validatingwebhookconfigurations` and ensure `failurePolicy` is not `Fail` while the controller is down.
+4. **Resource version conflicts** — high churn on Ingress objects can exhaust the controller's work queue; look for repeated `conflict` errors indicating another controller (e.g., legacy in-tree ingress) is also reconciling.
+5. **Subnet tags** — confirm subnets still carry `kubernetes.io/role/elb=1`; tag removal (e.g., after a VPC module upgrade) prevents ALB subnet discovery silently.
+
+**Resolution:**
+- Restore IRSA role binding or IAM policy if stripped; restart the controller deployment.
+- If webhook is blocking, temporarily patch `failurePolicy: Ignore` to unblock admission, then fix the controller.
+- Pin the controller to a dedicated node group with `priorityClassName: system-cluster-critical` to prevent eviction under pressure.
+- Add CloudWatch alarms on `elasticloadbalancing` API error rates and controller-pod restarts to catch recurrence early.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes graceful node shutdown and instance interruption handling — ensuring pods on spot or on-demand nodes drain safely before the underlying EC2 instance terminates?
+
+**Key points an interviewer wants to hear:**
+
+- **Karpenter's native interruption handling** (via SQS + EventBridge) reacts to EC2 Spot interruption notices, instance rebalance recommendations, and scheduled maintenance events; it cordons and drains the node up to 2 minutes before termination, which should be the first-line mechanism for Karpenter-managed clusters.
+- For **Cluster Autoscaler** or self-managed node groups, deploy **AWS Node Termination Handler (NTH)** in Queue Processor mode; it subscribes to the same EventBridge → SQS pipeline and issues `kubectl drain` before the instance is reclaimed.
+- Configure **`terminationGracePeriodSeconds`** on pods to match actual shutdown time (pre-stop hooks + in-flight request draining); default 30 s is frequently too short for stateful or long-connection workloads.
+- Use **`preStop` lifecycle hooks** (e.g., `sleep 5`) to introduce a delay between SIGTERM and process exit, giving kube-proxy and Envoy time to remove the pod from endpoint slices before connections are dropped.
+- Set `podDisruptionBudgets` on all critical workloads so drain operations respect minimum availability during node termination events.
+- For batch/ML jobs, annotate pods with **`karpenter.sh/do-not-disrupt: "true"`** (or NTH's equivalent annotation) to prevent drain for the duration of a critical computation window; pair with Spot diversification across instance families and AZs to reduce interruption probability.
+- Validate the full chain in **staging** using EC2's `terminate-instances` and Spot interruption simulation (`aws ec2 send-spot-instance-interruptions`) to confirm drain completes within the 2-minute window.
+
+---
+
+### Q: Behavioral — Your EKS platform team delivers infrastructure reliably, but application teams consistently complain that the platform is a "black box" — they can't understand why their pods are pending, why costs are high, or why deployments fail. How do you close this transparency gap?
+
+**Key points an interviewer wants to hear:**
+
+- **Self-service observability portal** — expose a curated Grafana dashboard per namespace showing pod status, HPA/VPA recommendations, quota utilization, and recent events; teams get signal without needing cluster access.
+- **Structured admission rejection messages** — rewrite OPA/Kyverno `deny` messages to include the exact policy violated, the offending field value, and a documentation link, so teams understand why a deployment was rejected rather than seeing a generic webhook error.
+- **Cost transparency** — integrate Kubecost (or OpenCost) with namespace-level chargeback reports delivered weekly to team leads; teams that can see their spend are far more receptive to rightsizing conversations.
+- **Pending pod explainer** — build or adopt a tool (e.g., `kubectl-node-debug`, custom controller) that annotates Pending pods with a human-readable reason (insufficient CPU, no matching node, quota exceeded) surfaced in the team's deployment pipeline or Slack.
+- **Platform changelog and SLO dashboard** — publish a public (internal) status page showing control-plane API latency, admission webhook p99 latency, and cluster autoscaler lag; teams stop blaming the platform for self-inflicted issues when they can see platform health in real time.
+- **Office hours and runbook co-authorship** — hold bi-weekly sessions where application teams bring real incidents; collaboratively document root causes in a shared runbook, shifting the relationship from adversarial to collaborative.
+- Measure success with a quarterly **developer experience survey** tracking "time to understand why my deployment failed" as a concrete metric tied to platform team OKRs.
