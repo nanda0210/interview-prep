@@ -3777,3 +3777,65 @@ Upgrading a Gateway controller (e.g., from Envoy Gateway 1.0 to 1.1) is high-ris
 - **Watch for config reconciliation storms:** On controller restart, it re-syncs all `HTTPRoute` and `Gateway` objects; in clusters with hundreds of routes this can briefly spike API server load and cause proxy reloads.
 - **Status field regression:** After upgrade, audit `HTTPRoute` and `Gateway` status conditions for any conditions that changed from `True` to `False` or new `Reason` values — these indicate behavioral changes the new version handles differently.
 - **Rollback plan:** Because CRD upgrades are often not reversible, snapshot etcd or test in a staging cluster with production-representative route counts before upgrading production.
+
+
+---
+
+## 🗓️ Added 2026-12-18 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-18 19:29 -->
+
+### Q: How does Gateway API's `ReferenceGrant` work, what are its exact scoping rules, and what happens when it is deleted while traffic is actively flowing?
+
+`ReferenceGrant` is a namespaced resource that allows resources in one namespace to reference resources in another (e.g., an `HTTPRoute` in `team-a` referencing a `Service` in `team-b`, or a `Gateway` referencing a `Secret` in `certs`). The grant specifies `from` (the referencing resource's group, kind, and namespace) and `to` (the target resource's group and kind within the grant's own namespace). Key scoping rules:
+
+- The `ReferenceGrant` must live in the **target** (referenced) namespace, not the source namespace.
+- It grants access by kind and namespace, not by individual resource name — there is no per-object granularity in the core spec (some implementations add name-level filtering via extensions).
+- If the grant is deleted, controllers must immediately re-evaluate all affected references and mark them `ResolvedRefs: False` with reason `RefNotPermitted`; data-plane behavior depends on the implementation but most will stop routing to the now-forbidden backend within one reconciliation cycle, causing connection failures.
+
+Operationally, treat `ReferenceGrant` as part of the same GitOps pipeline as the routes that depend on it; deleting it out-of-band is equivalent to removing a backend `Service` and will cause live traffic drops.
+
+---
+
+### Q: A team reports that an `HTTPRoute` with path-prefix matching `/api` and another with exact matching `/api/v1/health` both attach to the same listener, and the health route never receives traffic. How do you diagnose and fix this?
+
+Gateway API specifies a deterministic precedence for `HTTPRoute` match selection: **exact path > prefix path > regex path**, and within the same match type, **longer prefix wins**. However, precedence across *separate* `HTTPRoute` objects (not rules within one route) is implementation-defined when both routes match the same hostname and path space — the spec says the more specific match should win, but controllers are not all consistent. Diagnosis steps:
+
+1. Check `HTTPRoute` status conditions on both routes; look for `PartitionConflict` or similar warnings emitted by the controller.
+2. Confirm both routes share the same `parentRef` and listener `hostname` binding.
+3. Test with `kubectl exec` + `curl` from inside the cluster to isolate whether the issue is at the data plane or DNS.
+4. Review controller-specific documentation — NGINX Gateway Fabric and Envoy Gateway both implement cross-route precedence slightly differently.
+
+The fix is usually to consolidate both rules into a **single `HTTPRoute`** in the correct order (exact rule first), which gives the spec's intra-route precedence guarantees: exact > prefix, and within prefix, longest wins. If multi-team ownership prevents consolidation, verify the controller's documented behavior for cross-route conflicts and use `parentRef.sectionName` to partition listeners if needed.
+
+---
+
+### Q: What is Gateway API's `BackendTrafficPolicy` (experimental), how does it differ from `BackendLBPolicy`, and what operational use cases does each address?
+
+`BackendLBPolicy` (experimental) focuses specifically on **load-balancing algorithm selection** for a backend `Service` — round-robin, least-connections, consistent hash, etc. — and optionally session persistence parameters. `BackendTrafficPolicy` is a broader, emerging policy type (progressing through the experimental channel) that covers **connection-level traffic controls** such as connection pooling limits, circuit breaking thresholds, outlier detection, and retry budgets toward a backend.
+
+Key differences:
+
+| Concern | `BackendLBPolicy` | `BackendTrafficPolicy` |
+|---|---|---|
+| Algorithm selection | ✅ Core purpose | ❌ Not in scope |
+| Circuit breaking | ❌ | ✅ |
+| Connection pool limits | ❌ | ✅ |
+| Session persistence | ✅ (overlap) | Implementation-dependent |
+
+Operationally, use `BackendLBPolicy` when you need consistent-hash stickiness for cache-affinity workloads or want least-connections for long-lived connections (databases, streaming). Use `BackendTrafficPolicy` when you need to protect a backend from overload — set `maxPendingRequests` and `consecutiveErrors` thresholds to trigger the circuit breaker. Because both are experimental and `targetRef`-based, validate that your controller version supports them before relying on them in production; missing support causes silent no-ops, not errors.
+
+---
+
+### Q: Describe the behavioral and operational differences between Kubernetes `Ingress` and Gateway API `HTTPRoute` when handling TLS passthrough, and what are the limitations of each approach?
+
+**Ingress** has no native TLS passthrough mode in the core spec; it is handled entirely via implementation-specific annotations (e.g., `nginx.ingress.kubernetes.io/ssl-passthrough: "true"`). This means the behavior is non-portable, invisible in the resource schema, and cannot be validated by admission webhooks that only understand core Ingress fields. The Ingress controller proxies raw TCP to the backend, so the backend must terminate TLS itself.
+
+**Gateway API** handles TLS passthrough cleanly through a dedicated `TLSRoute` resource (or a `Gateway` listener with `tls.mode: Passthrough`). The listener does not hold `certificateRefs` in passthrough mode; SNI is used to route to the correct backend without decrypting the stream. This is first-class, schema-validated, and portable across conformant implementations.
+
+Operational limitations:
+
+- **Passthrough + header-based routing is impossible** — the Gateway cannot inspect HTTP headers since the payload is encrypted end-to-end.
+- **`HTTPRoute` cannot attach to a `Passthrough` listener** — only `TLSRoute` is valid; attaching an `HTTPRoute` will result in a `NotAllowed` condition.
+- **mTLS visibility is lost** at the Gateway layer; you cannot enforce client certificate policies without termination.
+- For mutual-TLS scenarios requiring both passthrough and policy enforcement, the recommended pattern is **re-encryption** (terminate at the Gateway, re-encrypt to the backend) using `BackendTLSPolicy`, not passthrough.

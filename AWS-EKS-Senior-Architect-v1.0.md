@@ -8518,3 +8518,63 @@ Webhooks are one of the highest-risk cluster-wide failure modes: a misconfigured
 - **Platform changelog and SLO dashboard** — publish a public (internal) status page showing control-plane API latency, admission webhook p99 latency, and cluster autoscaler lag; teams stop blaming the platform for self-inflicted issues when they can see platform health in real time.
 - **Office hours and runbook co-authorship** — hold bi-weekly sessions where application teams bring real incidents; collaboratively document root causes in a shared runbook, shifting the relationship from adversarial to collaborative.
 - Measure success with a quarterly **developer experience survey** tracking "time to understand why my deployment failed" as a concrete metric tied to platform team OKRs.
+
+
+---
+
+## 🗓️ Added 2026-12-18 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-18 19:28 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes NetworkPolicy at scale — ensuring teams can self-service network segmentation without creating cluster-wide security gaps?
+
+**Model Answer:**
+
+- **CNI selection is foundational**: EKS's default VPC CNI doesn't enforce NetworkPolicy natively; deploy a policy enforcement layer like Cilium, Calico, or enable VPC CNI's built-in Network Policy Controller (GA since EKS 1.25). Choose based on scale, eBPF needs, and AWS support posture.
+- **Default-deny baseline via admission control**: Use an OPA/Gatekeeper or Kyverno policy to require every new namespace to have a default-deny-all ingress and egress NetworkPolicy before any other workload policy is accepted. This prevents open namespaces from becoming lateral movement paths.
+- **GitOps-managed policy library**: Publish a curated library of reusable NetworkPolicy fragments (e.g., "allow ingress from ALB", "allow egress to RDS subnet CIDR", "allow cross-namespace from monitoring") that teams compose and reference via Kustomize overlays or Helm values, reducing hand-rolled policy errors.
+- **Policy validation in CI**: Integrate `netpol` linting tools (e.g., `network-policy-api` conformance tests, Cilium's `cilium policy validate`) into the application team's pipeline so invalid or overly permissive rules are caught before merge.
+- **Observability and drift detection**: Enable Cilium Hubble or Calico flow logs shipped to CloudWatch/S3; alert on flows that are explicitly dropped (misconfiguration signal) and flows that succeed but match no explicit allow rule (gap signal). Use this data to tighten policies over time.
+- **Namespace-scoped RBAC for policy objects**: Grant application teams `create/update/delete` on `NetworkPolicy` only within their own namespace; cluster-wide policies (CiliumClusterwideNetworkPolicy or Calico GlobalNetworkPolicy) are platform-team–only, applied via GitOps.
+- **Audit quarterly**: Automated tooling (e.g., a CronJob running `kubectl get networkpolicy -A` diffed against GitOps state) catches drift and orphaned policies from deleted workloads.
+
+---
+
+### Q: A production EKS cluster's pods are intermittently failing with `dial tcp: i/o timeout` when connecting to an RDS instance in the same VPC — but only pods on specific nodes and only during peak traffic. How do you diagnose and resolve this?
+
+**Model Answer:**
+
+The node-scoped and traffic-correlated pattern immediately points to a network-layer resource exhaustion problem rather than a DNS or IAM issue. Diagnostic and resolution steps:
+
+1. **Check conntrack table saturation**: On the affected nodes, run `conntrack -C` or inspect `/proc/sys/net/netfilter/nf_conntrack_count` vs `nf_conntrack_max`. VPC CNI's iptables-based NAT path fills the conntrack table under high connection rates; a full table silently drops new connections.
+2. **Check Security Group rule limits**: Each ENI has a maximum of 60 inbound + 60 outbound SG rules (by default). Under VPC CNI prefix delegation or many pods per node, verify the node's ENI SG isn't at rule capacity.
+3. **Inspect kube-proxy or iptables rule scaling**: Large numbers of Services/Endpoints can cause iptables traversal latency. Check kube-proxy metrics (`sync_proxy_rules_duration_seconds`) and consider migrating to IPVS mode or Cilium eBPF dataplane for high-connection workloads.
+4. **Verify RDS Security Group inbound limits**: RDS SGs accumulate pod CIDR ranges or node SG references; ensure the RDS SG isn't at the 1000-inbound-rule limit and that VPC CNI's Security Groups for Pods feature is used to give pods a stable SG rather than relying on node CIDR ranges.
+5. **Check TCP TIME_WAIT and ephemeral port exhaustion**: High-throughput short-lived connections to RDS exhaust the ephemeral port range (`/proc/sys/net/ipv4/ip_local_port_range`). Tune via node-level sysctl (using a privileged DaemonSet or Bottlerocket settings) and enforce connection pooling (e.g., RDS Proxy) at the application layer.
+6. **Resolution**: Deploy RDS Proxy to multiplex connections, enable Security Groups for Pods to give workloads dedicated SGs, increase `nf_conntrack_max` via node user-data, and migrate high-throughput nodes to Cilium eBPF to bypass conntrack entirely for in-cluster paths.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes secret hygiene — ensuring sensitive values never land in etcd unencrypted, are rotated automatically, and are auditable across 40+ clusters?
+
+**Model Answer:**
+
+- **Encryption at rest as a baseline**: Enable EKS envelope encryption for Kubernetes Secrets using an AWS KMS CMK. This is a one-time cluster flag but must be validated for all 40 clusters via a Config Rule or custom Terraform check in the platform pipeline.
+- **Eliminate native Secrets for sensitive data**: Mandate through Kyverno/Gatekeeper admission policies that workloads must not mount Kubernetes Secrets containing values matching sensitive patterns (AWS keys, database URIs). Instead, require the use of ASCP (AWS Secrets Manager CSI Driver) or External Secrets Operator (ESO) to sync from AWS Secrets Manager or Parameter Store.
+- **ESO as the standard interface**: Deploy ESO centrally as a managed add-on. Teams declare `ExternalSecret` CRDs referencing their Secrets Manager paths; ESO syncs and auto-refreshes on a configurable interval (e.g., 1h). Secret rotation in Secrets Manager is automatically picked up without pod restarts (with `refreshInterval` and `secretStoreRef` properly configured).
+- **IRSA-scoped access**: Each team's ESO `ClusterSecretStore` or namespace-scoped `SecretStore` uses a dedicated IAM role (via IRSA) with least-privilege `secretsmanager:GetSecretValue` permission scoped to their secret ARN prefix. Cross-namespace access is explicitly blocked.
+- **Admission control to prevent raw secrets**: Kyverno `ClusterPolicy` blocks creation of `Secret` objects with `data` values that are not empty or placeholder — effectively preventing teams from bypassing ESO and writing sensitive data directly into etcd.
+- **Auditability**: CloudTrail logs all `GetSecretValue` calls (who, when, which secret). Kubernetes audit logs capture all `get/list` on Secret objects. Ship both to a centralized SIEM; alert on direct Secret reads outside of ESO service accounts.
+- **Rotation testing in CI**: Include a rotation smoke test in the platform test suite — trigger a Secrets Manager rotation for a test secret and verify ESO propagates the new value within the `refreshInterval` SLA.
+
+---
+
+### Q: Behavioral — Your EKS platform team has built a robust, secure shared cluster platform, but a VP is now asking why the organization shouldn't just use a fully managed service like AWS App Runner or Fargate-only ECS instead of maintaining Kubernetes. How do you respond?
+
+**Model Answer:**
+
+This is a classic "right tool for the right job" conversation that requires acknowledging legitimate trade-offs rather than defending Kubernetes religiously:
+
+- **Acknowledge the valid concern**: EKS has real operational overhead — control plane upgrades, add-on management, networking complexity, and the need for a skilled platform team. For simple stateless web services with predictable traffic, App Runner or ECS Fargate can deliver faster time-to-value with less toil.
+- **Identify where EKS creates irreplaceable leverage**: Our workloads include stateful services, complex multi-container sidecar patterns, custom scheduling requirements (GPU, bare-metal), fine-grained RBAC multi-tenancy across 50 teams, and GitOps-driven delivery pipelines — capabilities that ECS and App Runner don't support at the same depth or flexibility.
+- **Quantify the platform team's value**: The shared EKS platform amortizes infrastructure costs across 50 teams. Each team doesn't need their own infra engineers. The platform team handles security hardening, compliance, and upgrades centrally — the alternative is

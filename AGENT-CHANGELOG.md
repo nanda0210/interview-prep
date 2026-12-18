@@ -1705,3 +1705,21 @@ _Committed & pushed: yes_
 - How do you reason about and configure Gateway API for a zero-downtime rolling upgrade of the Gateway controller itself (not the application), and what are the failure modes to watch for?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-18 19:29:26
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8069 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes NetworkPolicy at scale — ensuring teams can self-service network segmentation without creating cluster-wide security gaps?
+- A production EKS cluster's pods are intermittently failing with `dial tcp: i/o timeout` when connecting to an RDS instance in the same VPC — but only pods on specific nodes and only during peak traffic. How do you diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes secret hygiene — ensuring sensitive values never land in etcd unencrypted, are rotated automatically, and are auditable across 40+ clusters?
+- Behavioral — Your EKS platform team has built a robust, secure shared cluster platform, but a VP is now asking why the organization shouldn't just use a fully managed service like AWS App Runner or Fargate-only ECS instead of maintaining Kubernetes. How do you respond?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (6275 chars)
+- How does Gateway API's `ReferenceGrant` work, what are its exact scoping rules, and what happens when it is deleted while traffic is actively flowing?
+- A team reports that an `HTTPRoute` with path-prefix matching `/api` and another with exact matching `/api/v1/health` both attach to the same listener, and the health route never receives traffic. How do you diagnose and fix this?
+- What is Gateway API's `BackendTrafficPolicy` (experimental), how does it differ from `BackendLBPolicy`, and what operational use cases does each address?
+- Describe the behavioral and operational differences between Kubernetes `Ingress` and Gateway API `HTTPRoute` when handling TLS passthrough, and what are the limitations of each approach?
+
+_Committed & pushed: yes_
