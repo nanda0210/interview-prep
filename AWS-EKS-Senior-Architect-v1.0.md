@@ -8578,3 +8578,59 @@ This is a classic "right tool for the right job" conversation that requires ackn
 - **Acknowledge the valid concern**: EKS has real operational overhead — control plane upgrades, add-on management, networking complexity, and the need for a skilled platform team. For simple stateless web services with predictable traffic, App Runner or ECS Fargate can deliver faster time-to-value with less toil.
 - **Identify where EKS creates irreplaceable leverage**: Our workloads include stateful services, complex multi-container sidecar patterns, custom scheduling requirements (GPU, bare-metal), fine-grained RBAC multi-tenancy across 50 teams, and GitOps-driven delivery pipelines — capabilities that ECS and App Runner don't support at the same depth or flexibility.
 - **Quantify the platform team's value**: The shared EKS platform amortizes infrastructure costs across 50 teams. Each team doesn't need their own infra engineers. The platform team handles security hardening, compliance, and upgrades centrally — the alternative is
+
+
+---
+
+## 🗓️ Added 2026-12-19 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-19 19:00 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes HorizontalPodAutoscaler (HPA) reliability at scale — ensuring autoscaling is accurate, responsive, and doesn't cause cascading failures across a multi-tenant fleet?
+
+**Key points an interviewer wants to hear:**
+
+- **Metrics foundation first:** HPA accuracy depends entirely on metrics availability. Deploy the Kubernetes Metrics Server for CPU/memory HPA, and KEDA or Prometheus Adapter for custom/external metrics (SQS queue depth, request latency, etc.). Treat the metrics pipeline as a critical platform dependency with its own availability SLO.
+- **Scaling behavior tuning:** Default HPA scale-down aggressiveness causes thrashing. Set `behavior.scaleDown.stabilizationWindowSeconds` (e.g., 300s) and limit scale-down step size. Configure `scaleUp` with appropriate burst limits so sudden traffic spikes scale fast without over-provisioning permanently.
+- **Prevent resource-limit conflicts:** HPA is ineffective when pods hit CPU throttling before HPA reacts. Enforce a platform policy (via OPA/Kyverno) that all HPA-managed Deployments set CPU `requests` without CPU `limits` (or generous limits), and pair with VPA in recommendation-only mode to keep requests accurate.
+- **Multi-tenant fairness:** In shared clusters, unbounded HPA scale-up by one tenant can exhaust node capacity and starve others. Use `ResourceQuota` with `max replicas` constraints enforced via admission webhooks, and ensure Karpenter/Cluster Autoscaler node provisioning can keep pace with legitimate scale events.
+- **PodDisruptionBudget pairing:** Every HPA-managed workload must have a matching PDB to prevent scale-down from violating availability guarantees during simultaneous Kubernetes-driven evictions.
+- **Observability and alerting:** Alert on HPA `unable to compute replica count` conditions (metrics unavailable), `DesiredReplicas` hitting `maxReplicas` for extended periods (capacity ceiling reached), and `currentReplicas` oscillating rapidly (thrashing). Surface these in a platform-level HPA health dashboard.
+- **GitOps enforcement:** Manage HPA objects via GitOps; block manual `kubectl patch` overwrites of `minReplicas`/`maxReplicas` in production namespaces using admission policy, preventing ad-hoc drift during incidents.
+
+---
+
+### Q: A production EKS cluster's pods are intermittently failing with `x509: certificate signed by unknown authority` errors when calling an internal service, but TLS certificates appear valid when inspected manually — how do you systematically diagnose and resolve this?
+
+**Key points an interviewer wants to hear:**
+
+- **Distinguish client vs. server trust:** The error means the *calling* pod doesn't trust the CA that signed the *server's* certificate — not that the cert itself is invalid. Confirm by running `openssl s_client -connect <service>:<port>` from inside the failing pod to see the full certificate chain presented.
+- **Custom CA injection gap:** The most common EKS root cause is an internal CA (private PKI, service mesh CA, or corporate root) not being injected into pod trust stores. Check whether the custom CA bundle is mounted into the pod's container filesystem (`/etc/ssl/certs`) or injected via a ConfigMap/Secret. Compare the CA bundle inside the failing pod against the CA that signed the server cert.
+- **Intermittency indicates certificate rotation race:** If errors are intermittent, a CA or leaf cert rotation may have completed on the server side but the client pod's mounted CA bundle (from a projected Secret) hasn't refreshed. Verify Secret rotation propagation delay; pods do not automatically restart when mounted Secrets update — consider using cert-manager's `csi-driver` or Reloader to handle propagation.
+- **Service mesh mTLS misconfiguration:** In Istio/Linkerd environments, `x509` errors often indicate a mTLS policy mismatch — one side is in PERMISSIVE mode and the other is enforcing strict mTLS with its own CA. Check `PeerAuthentication` and `DestinationRule` resources.
+- **Node-level vs. pod-level trust stores:** Some SDKs (Java, Go, Node.js) use the OS trust store; others use a bundled store. Confirm which trust store the application runtime uses, and ensure the custom CA is injected into the correct location for that runtime.
+- **Resolution:** Automate CA bundle injection via a MutatingWebhookConfiguration or a cert-manager `ClusterIssuer` CA trust bundle synced with the `trust-manager` operator. Establish a certificate rotation runbook that includes rolling pod restarts or CSI-based dynamic secret mounting to eliminate propagation gaps.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes StatefulSet operational safety at scale — ensuring storage, identity, and upgrade operations don't cause data loss or prolonged unavailability across a multi-tenant fleet?
+
+**Key points an interviewer wants to hear:**
+
+- **Admission guardrails at onboarding:** Enforce via OPA/Kyverno that all StatefulSets declare `podManagementPolicy`, `updateStrategy` (prefer `RollingUpdate` with `partition` for canary-style upgrades), explicit `volumeClaimTemplates` storage classes, and a matching PDB. Reject StatefulSets without these fields to prevent unsafe defaults.
+- **Persistent volume protection:** Enable `StorageClass` `reclaimPolicy: Retain` for stateful workloads in production namespaces. Use a platform policy to block `Delete` reclaim policies on PVCs attached to StatefulSets. Implement automated EBS snapshot schedules via AWS Data Lifecycle Manager, tagged to the StatefulSet namespace and name.
+- **Staged upgrade strategy:** Use `updateStrategy.rollingUpdate.partition` to implement canary upgrades — update one pod at a time, validate application-level quorum health (e.g., Kafka ISR, etcd cluster health) before decrementing the partition. Provide teams with a standard upgrade runbook and automate partition management via a platform operator.
+- **Node drain safety:** StatefulSet pods have sticky PVC bindings; draining a node with a StatefulSet pod causes the replacement pod to be unschedulable until the node fully terminates and EBS volume detaches. Configure pod `terminationGracePeriodSeconds` appropriately and use `kubectl drain --timeout` with monitoring. Karpenter's graceful node termination window must exceed the StatefulSet pod's shutdown time.
+- **Headless service and DNS stability:** StatefulSet pod identity (DNS: `<pod>.<headless-svc>.<ns>.svc.cluster.local`) breaks if the headless Service is deleted or renamed. Enforce immutability on headless Service names via admission policy and monitor for DNS resolution failures correlated to StatefulSet pod restarts.
+- **Multi-tenant isolation:** Isolate StatefulSet workloads to dedicated node groups with taints/tolerations to prevent noisy-neighbor I/O saturation. Use `StorageClass` with `volumeBindingMode: WaitForFirstConsumer` to ensure PVCs are provisioned in the same AZ as the scheduled pod, eliminating cross-AZ EBS attachment failures.
+- **Observability:** Alert on StatefulSet pods stuck in `Pending` (PVC binding failure), `CrashLoopBackOff` after rolling updates, and PVC storage utilization approaching capacity — all leading indicators of imminent data-loss risk.
+
+---
+
+### Q: Behavioral — Your EKS platform team has built a sophisticated internal developer platform on top of EKS, but adoption has stalled because developers say it's harder to use than their previous VM-based workflow — how do you turn this around?
+
+**Key points an interviewer wants to hear:**
+
+- **Start with structured discovery, not assumptions:** I'd run a brief but systematic developer experience audit — a mix of surveys (quantify friction points), shadowing sessions (watch developers try to deploy their first app end-to-end), and reviewing support tickets. This surfaces the specific pain points (is it local development, CI integration, secrets management, debugging, or something else?) rather than guessing.
+- **Identify the "first mile" problem:** The highest-impact friction is almost always the first deployment experience. I'd map the full journey from "I have a Docker image" to "my service is running and observable in production," then ruthlessly eliminate every manual step. If that journey takes more than 30 minutes unassisted, the platform will lose.
+- **Build paved paths

@@ -1723,3 +1723,21 @@ _Committed & pushed: yes_
 - Describe the behavioral and operational differences between Kubernetes `Ingress` and Gateway API `HTTPRoute` when handling TLS passthrough, and what are the limitations of each approach?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-19 19:00:41
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8486 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes HorizontalPodAutoscaler (HPA) reliability at scale — ensuring autoscaling is accurate, responsive, and doesn't cause cascading failures across a multi-tenant fleet?
+- A production EKS cluster's pods are intermittently failing with `x509: certificate signed by unknown authority` errors when calling an internal service, but TLS certificates appear valid when inspected manually — how do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes StatefulSet operational safety at scale — ensuring storage, identity, and upgrade operations don't cause data loss or prolonged unavailability across a multi-tenant fleet?
+- Behavioral — Your EKS platform team has built a sophisticated internal developer platform on top of EKS, but adoption has stalled because developers say it's harder to use than their previous VM-based workflow — how do you turn this around?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (5354 chars)
+- How does Gateway API's `GatewayClass` controller reconciliation interact with the `Gateway` provisioning lifecycle, and what does it mean operationally when a `GatewayClass` enters a `condition.type: Accepted` = `False` state?
+- A team deploys an `HTTPRoute` with two `backendRefs` for traffic splitting (80/20), but all traffic goes to one backend. Walk through your complete diagnostic process.
+- What are the design trade-offs of using Gateway API's `HTTPRoute` `parentRef.port` field, and when does omitting it cause ambiguous or unintended behavior?
+- Describe how you would design and enforce a multi-tier Gateway API architecture where a "platform" team owns infrastructure Gateways and "product" teams own HTTPRoutes, including RBAC, policy guardrails, and audit mechanisms.
+
+_Committed & pushed: yes_

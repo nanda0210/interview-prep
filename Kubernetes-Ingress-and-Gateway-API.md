@@ -3839,3 +3839,32 @@ Operational limitations:
 - **`HTTPRoute` cannot attach to a `Passthrough` listener** — only `TLSRoute` is valid; attaching an `HTTPRoute` will result in a `NotAllowed` condition.
 - **mTLS visibility is lost** at the Gateway layer; you cannot enforce client certificate policies without termination.
 - For mutual-TLS scenarios requiring both passthrough and policy enforcement, the recommended pattern is **re-encryption** (terminate at the Gateway, re-encrypt to the backend) using `BackendTLSPolicy`, not passthrough.
+
+
+---
+
+## 🗓️ Added 2026-12-19 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-19 19:00 -->
+
+### Q: How does Gateway API's `GatewayClass` controller reconciliation interact with the `Gateway` provisioning lifecycle, and what does it mean operationally when a `GatewayClass` enters a `condition.type: Accepted` = `False` state?
+
+A `GatewayClass` with `Accepted: False` means no controller is actively managing it — commonly because the `controllerName` string doesn't match any running controller's identity, or the controller pod is down. Any `Gateway` referencing that class will also stall: it will never receive an IP/hostname and all attached `HTTPRoutes` will report `ResolvedRefs: False` with reason `InvalidGateway`. Operationally, the key signals to check are: (1) the controller's own pod logs for startup errors or CRD version mismatches, (2) whether the `controllerName` exactly matches (case-sensitive string comparison), and (3) whether the GatewayClass CRD version installed matches what the controller expects. Recovery requires fixing the root cause and triggering a controller restart; `Gateways` and routes are automatically reconciled once `Accepted` flips to `True`. Platform teams should alert on `GatewayClass` conditions in their monitoring and avoid manually editing status subresources, as controllers will overwrite them.
+
+---
+
+### Q: A team deploys an `HTTPRoute` with two `backendRefs` for traffic splitting (80/20), but all traffic goes to one backend. Walk through your complete diagnostic process.
+
+Start by confirming the `HTTPRoute` status: `kubectl get httproute -o yaml` and check each `parentRef` condition — if `ResolvedRefs` is `False`, one backend may be unresolvable, causing the implementation to drop its weight or fall back to the healthy backend only. Next verify both `Services` exist in the correct namespace, have matching ports, and have at least one ready `EndpointSlice` entry. Check whether `ReferenceGrant` is required (cross-namespace backends) and present. Inspect the data-plane proxy config (e.g., `istioctl proxy-config cluster`, `kubectl exec` into the gateway pod) to confirm both upstream clusters are programmed with the correct weights. Some implementations silently normalize weights when one backend is `0` or missing — confirm total weights sum to something non-zero. Finally, check if a `BackendLBPolicy` or vendor-specific `DestinationRule` is overriding the weight. The fix is usually either restoring the missing backend, adding the `ReferenceGrant`, or correcting the weight values.
+
+---
+
+### Q: What are the design trade-offs of using Gateway API's `HTTPRoute` `parentRef.port` field, and when does omitting it cause ambiguous or unintended behavior?
+
+`parentRef.port` pins an `HTTPRoute` to a specific listener on the `Gateway` identified by port number, complementing `sectionName` (which matches by listener name). Omitting both `sectionName` and `port` means the route attaches to *all* listeners whose `AllowedRoutes` criteria are satisfied — which can be intentional (same route served on 80 and 443) but dangerous if listeners have different security postures (e.g., an mTLS-required listener and an open listener). When two listeners share a port but differ by protocol or hostname, omitting `port` with only `sectionName` is safer and more explicit. The pitfall is that Gateway implementations vary in whether they treat `port`-only attachment as matching all listeners on that port or rejecting the route if multiple listeners share the port. Best practice: always specify `sectionName` derived from a stable listener name for production routes, and use `port` only as an additional constraint. Document listener naming conventions in your platform's runbook to prevent drift.
+
+---
+
+### Q: Describe how you would design and enforce a multi-tier Gateway API architecture where a "platform" team owns infrastructure Gateways and "product" teams own HTTPRoutes, including RBAC, policy guardrails, and audit mechanisms.
+
+The core separation uses Kubernetes RBAC: platform team gets `create/update/delete` on `GatewayClass` and `Gateway` resources cluster-wide; product teams get `create/update/delete` on `HTTPRoute`, `GRPCRoute`, etc., scoped to their own namespaces only. `AllowedRoutes` on each `Gateway` listener is set to `namespaces: {from: Selector}` with a label selector (e.g., `team: product`) so only approved namespaces can attach — preventing unauthorized tenants from hijacking shared listeners. For policy enforcement, `HTTPRoute`-level policies (timeouts, retries) are owned by product teams; `Gateway`-level policies (global rate limits, mTLS, WAF) are owned by the platform team and cannot be overridden downward due to Gateway API's hierarchical policy merging rules (Gateway-level wins for conflicting fields). Audit mechanisms include: OPA/Gatekeeper or Kyverno admission policies that reject `HTTPRoute` resources targeting listeners outside the team's designated namespace selector, and Git history via GitOps (Flux/ArgoCD) with `Gateway` resources in a protected repo requiring platform-team PR approval. Regular reconciliation drift detection (e.g., comparing live cluster state to Git) catches out-of-band changes. Alert on any `HTTPRoute` whose `Accepted` condition is `False` with reason `NotAllowedByListeners` to surface misconfiguration quickly.
