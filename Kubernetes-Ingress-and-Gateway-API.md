@@ -3868,3 +3868,80 @@ Start by confirming the `HTTPRoute` status: `kubectl get httproute -o yaml` and 
 ### Q: Describe how you would design and enforce a multi-tier Gateway API architecture where a "platform" team owns infrastructure Gateways and "product" teams own HTTPRoutes, including RBAC, policy guardrails, and audit mechanisms.
 
 The core separation uses Kubernetes RBAC: platform team gets `create/update/delete` on `GatewayClass` and `Gateway` resources cluster-wide; product teams get `create/update/delete` on `HTTPRoute`, `GRPCRoute`, etc., scoped to their own namespaces only. `AllowedRoutes` on each `Gateway` listener is set to `namespaces: {from: Selector}` with a label selector (e.g., `team: product`) so only approved namespaces can attach — preventing unauthorized tenants from hijacking shared listeners. For policy enforcement, `HTTPRoute`-level policies (timeouts, retries) are owned by product teams; `Gateway`-level policies (global rate limits, mTLS, WAF) are owned by the platform team and cannot be overridden downward due to Gateway API's hierarchical policy merging rules (Gateway-level wins for conflicting fields). Audit mechanisms include: OPA/Gatekeeper or Kyverno admission policies that reject `HTTPRoute` resources targeting listeners outside the team's designated namespace selector, and Git history via GitOps (Flux/ArgoCD) with `Gateway` resources in a protected repo requiring platform-team PR approval. Regular reconciliation drift detection (e.g., comparing live cluster state to Git) catches out-of-band changes. Alert on any `HTTPRoute` whose `Accepted` condition is `False` with reason `NotAllowedByListeners` to surface misconfiguration quickly.
+
+
+---
+
+## 🗓️ Added 2026-12-20 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-20 19:02 -->
+
+### Q: How does Gateway API's `HTTPRoute` handle the case where two routes have identical match criteria (same hostname, path, headers), and what are the tie-breaking rules an implementer must follow?
+
+**Model Answer:**
+
+The Gateway API specification defines a strict precedence order to resolve conflicts between equally specific matches:
+
+1. **Hostname specificity** – exact hostnames beat wildcards (`foo.example.com` > `*.example.com` > no hostname).
+2. **Path specificity** – within the same hostname, longer/more-specific paths win; exact matches beat prefix matches of equal length.
+3. **Header and query-parameter match count** – more match conditions on a rule wins.
+4. **Route creation timestamp** – if all of the above are equal, the older `HTTPRoute` (by `creationTimestamp`) wins; ties there break on namespace/name lexicographic order.
+
+When two routes remain truly equal after all tiebreakers, implementations are allowed to pick either, but must reflect the conflict in the route's `status.conditions` with `Reason: RouteConflict`. Platform teams should treat any `RouteConflict` condition as a deployment gate in CI and use admission webhooks or policy tools (OPA/Kyverno) to prevent duplicate match criteria before they reach the cluster.
+
+---
+
+### Q: What is the purpose of Gateway API's `HTTPRoute` `grpcRoute`-style match semantics versus using raw `HTTPRoute` for gRPC, and what are the operational differences between `GRPCRoute` and an `HTTPRoute` targeting a gRPC backend?
+
+**Model Answer:**
+
+`GRPCRoute` (promoted to Standard in v1.1) is purpose-built for gRPC and understands the protocol natively:
+
+- **Match semantics**: `GRPCRoute` matches on gRPC `Service` and `Method` names (which map to HTTP/2 path segments `/package.Service/Method`), making intent explicit. An `HTTPRoute` can achieve the same by matching the equivalent path string, but loses semantic clarity and tooling support.
+- **Header handling**: `GRPCRoute` automatically understands gRPC metadata (sent as HTTP/2 headers), while `HTTPRoute` requires manually specifying header match rules.
+- **Protocol negotiation**: `GRPCRoute` signals to the data plane that backends speak gRPC/HTTP2, ensuring the proxy uses `h2c` or TLS ALPN `h2` for backend connections. Using `HTTPRoute` without an equivalent backend protocol annotation risks the proxy downgrading to HTTP/1.1, breaking streaming RPCs.
+- **Observability**: Implementations that support `GRPCRoute` can emit gRPC-specific metrics (status codes, method labels) rather than generic HTTP metrics.
+- **Trade-off**: Not all Gateway implementations support `GRPCRoute` yet; teams on those implementations must fall back to `HTTPRoute` with careful path matching and backend protocol annotations, accepting reduced observability and increased misconfiguration risk.
+
+---
+
+### Q: A platform team discovers that after enabling `HTTPRoute` path rewrites via a `URLRewrite` filter, some backend services return absolute redirects (3xx) using their internal path, breaking the client experience. How do you diagnose and fix this?
+
+**Model Answer:**
+
+This is a classic "redirect loop / broken absolute redirect" problem caused by the backend being unaware of the rewritten path:
+
+**Diagnosis steps:**
+1. Capture a response with `curl -v` or a proxy trace to confirm the `Location` header contains the internal (pre-rewrite) path rather than the external path.
+2. Check whether the backend application generates redirects from its own path context (e.g., a `/health` → `/health/` trailing-slash redirect from a framework).
+3. Verify that the `URLRewrite` filter is applied to the request but not reflected back in any `X-Forwarded-*` or `X-Original-URL` headers the backend relies on.
+
+**Root causes and fixes:**
+- **Backend generates redirects from its own path**: Configure the backend application to trust and use `X-Forwarded-Prefix` or an equivalent header. Many frameworks (Spring, Django, Express) have a path-prefix configuration option for reverse-proxy deployments.
+- **Missing `X-Forwarded-For`/`X-Forwarded-Host` headers**: Add a `RequestHeaderModifier` filter to inject `X-Forwarded-Host` and `X-Forwarded-Proto` so the backend can construct correct absolute URLs.
+- **Double rewrite**: Ensure a `URLRewrite` filter isn't also being applied by an upstream policy (e.g., a `HTTPRoute`-level filter and a `Gateway`-level extension policy both rewriting the path).
+- **Mitigation pattern**: When rewrites are unavoidable and the backend can't be changed, add a `ResponseHeaderModifier` filter to intercept and rewrite the `Location` header on 3xx responses — though this is fragile and should be a last resort. The long-term fix is always to make the backend proxy-aware.
+
+---
+
+### Q: How do you think about and implement rate limiting for traffic routed through Gateway API, and what are the trade-offs between doing it at the Gateway layer versus in a service mesh sidecar?
+
+**Model Answer:**
+
+Gateway API itself has no built-in rate-limiting resource in the Standard channel; rate limiting is implemented via implementation-specific extension mechanisms:
+
+**At the Gateway layer (ingress rate limiting):**
+- Configured via implementation-specific annotations, `ExtensionRef` filters on `HTTPRoute`, or vendor-specific policy CRDs (e.g., Envoy Gateway's `BackendTrafficPolicy`, Kong's `KongPlugin`, NGINX's `GlobalRateLimit`).
+- **Pros**: Enforces limits at the perimeter before requests consume backend resources; single enforcement point; scales with the Gateway's existing infrastructure; no sidecar overhead.
+- **Cons**: Coarse-grained — typically keyed on IP, header, or path rather than authenticated identity; shared state for distributed rate limiting requires an external store (Redis); implementation-specific, reducing portability.
+
+**At the service mesh sidecar layer:**
+- Each sidecar (Envoy, Linkerd proxy) enforces limits closer to the service, enabling per-service and per-identity (mTLS SPIFFE ID) policies.
+- **Pros**: Fine-grained, identity-aware; works for east-west traffic too; portable across ingress implementations.
+- **Cons**: Adds latency per hop; sidecar resource consumption multiplies with service count; requires a mesh control plane and distributed rate-limit backend.
+
+**Design guidance:**
+- Use Gateway-layer rate limiting for coarse protection against external abuse (DDoS, scraping) keyed on IP or API key header.
+- Use mesh-layer rate limiting for internal service-to-service quota enforcement keyed on workload identity.
+- Avoid duplicating the same limits at both layers — cascading limits create confusing 429 responses that are hard to attribute.
+- Always externalise rate-limit counters to a low-latency shared store (Redis Cluster) when the Gateway runs as multiple replicas; in-memory counters give per-pod limits, not global limits, which is a common production misconfiguration.

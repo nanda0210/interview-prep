@@ -1741,3 +1741,21 @@ _Committed & pushed: yes_
 - Describe how you would design and enforce a multi-tier Gateway API architecture where a "platform" team owns infrastructure Gateways and "product" teams own HTTPRoutes, including RBAC, policy guardrails, and audit mechanisms.
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-20 19:02:00
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8145 chars)
+- A production EKS cluster running Karpenter suddenly begins provisioning exclusively `x86_64` nodes even though many pods have `kubernetes.io/arch: arm64` node selectors — how do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes job and batch workload reliability — ensuring Jobs, CronJobs, and long-running batch pipelines complete successfully without orphaning resources or overwhelming the cluster?
+- Behavioral — Your organization's EKS platform team has just open-sourced an internal Kubernetes operator that became unexpectedly popular, attracting external contributors and production users outside your company. How do you manage the resulting operational, security, and strategic tensions?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes service account token hygiene — ensuring short-lived, audience-scoped IRSA tokens are used correctly and legacy long-lived tokens are eliminated across a large multi-team cluster fleet?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (6969 chars)
+- How does Gateway API's `HTTPRoute` handle the case where two routes have identical match criteria (same hostname, path, headers), and what are the tie-breaking rules an implementer must follow?
+- What is the purpose of Gateway API's `HTTPRoute` `grpcRoute`-style match semantics versus using raw `HTTPRoute` for gRPC, and what are the operational differences between `GRPCRoute` and an `HTTPRoute` targeting a gRPC backend?
+- A platform team discovers that after enabling `HTTPRoute` path rewrites via a `URLRewrite` filter, some backend services return absolute redirects (3xx) using their internal path, breaking the client experience. How do you diagnose and fix this?
+- How do you think about and implement rate limiting for traffic routed through Gateway API, and what are the trade-offs between doing it at the Gateway layer versus in a service mesh sidecar?
+
+_Committed & pushed: yes_

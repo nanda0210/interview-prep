@@ -8634,3 +8634,63 @@ This is a classic "right tool for the right job" conversation that requires ackn
 - **Start with structured discovery, not assumptions:** I'd run a brief but systematic developer experience audit — a mix of surveys (quantify friction points), shadowing sessions (watch developers try to deploy their first app end-to-end), and reviewing support tickets. This surfaces the specific pain points (is it local development, CI integration, secrets management, debugging, or something else?) rather than guessing.
 - **Identify the "first mile" problem:** The highest-impact friction is almost always the first deployment experience. I'd map the full journey from "I have a Docker image" to "my service is running and observable in production," then ruthlessly eliminate every manual step. If that journey takes more than 30 minutes unassisted, the platform will lose.
 - **Build paved paths
+
+
+---
+
+## 🗓️ Added 2026-12-20 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-20 19:01 -->
+
+### Q: A production EKS cluster running Karpenter suddenly begins provisioning exclusively `x86_64` nodes even though many pods have `kubernetes.io/arch: arm64` node selectors — how do you systematically diagnose and resolve this?
+
+**Key diagnostic steps:**
+
+- **Check Karpenter NodePool/EC2NodeClass configuration** — verify `amiFamily`, `instanceCategory`, and `instanceArchitecture` requirements still include `arm64`; a recent drift in Terraform or GitOps config may have constrained the pool to `x86_64` only.
+- **Inspect Karpenter controller logs** (`kubectl logs -n karpenter deploy/karpenter`) for scheduling decisions; Karpenter logs the exact reason a node shape was chosen, including which requirements were intersected.
+- **Validate AMI availability** — confirm Graviton-compatible EKS-optimized AMIs exist for the target Kubernetes version in your region; AWS occasionally has regional capacity delays for new AMIs.
+- **Check EC2 capacity availability** — Karpenter falls back to available instance types when Spot or On-Demand capacity is exhausted; use `karpenter.sh/capacity-type` and `karpenter.k8s.aws/instance-generation` requirements to narrow the investigation.
+- **Review NodePool `weight` and multiple NodePool interactions** — if a secondary NodePool covering only `x86_64` has higher weight or fewer constraints, Karpenter may be selecting it preferentially.
+- **Immediate mitigation**: add a temporary `karpenter.k8s.aws/instance-architecture: arm64` requirement to the NodePool or annotate pending pods with a `nodeSelector` to force re-evaluation; long-term, enforce NodePool-as-code with CI validation and OPA policies that gate changes removing `arm64` support.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes job and batch workload reliability — ensuring Jobs, CronJobs, and long-running batch pipelines complete successfully without orphaning resources or overwhelming the cluster?
+
+**Core design pillars:**
+
+- **Job hygiene policies via admission webhooks** — enforce `backoffLimit`, `activeDeadlineSeconds`, and `ttlSecondsAfterFinished` on all Job objects; without TTL, completed Job pods accumulate and exhaust etcd storage and API server list performance over months.
+- **CronJob concurrency and history controls** — mandate `concurrencyPolicy: Forbid` or `Replace` for idempotency-sensitive jobs; enforce `successfulJobsHistoryLimit` and `failedJobsHistoryLimit` ≤ 3 via policy to bound object count.
+- **Priority classes and namespace resource quotas for batch** — assign batch workloads a lower `PriorityClass` than latency-sensitive services; use `ResourceQuota` with `count/jobs.batch` to prevent runaway CronJob fan-out during catch-up storms after cluster downtime.
+- **Karpenter or Cluster Autoscaler batch node pools** — dedicate a separate NodePool/node group with high-memory or GPU instances, `NoSchedule` taints, and tolerations only batch Jobs carry; prevents batch from crowding service pods during scale-out.
+- **Spot interruption handling for batch** — use `karpenter.sh/do-not-disrupt: "true"` annotation on Job pods during critical phases, combined with checkpointing logic in the application; Karpenter respects this annotation and avoids voluntary disruption.
+- **Observability** — emit `kube_job_failed`, `kube_cronjob_next_schedule_deviation`, and custom batch SLO metrics to Prometheus; alert on jobs exceeding `activeDeadlineSeconds` by 20% as an early warning before complete failure.
+- **GitOps-managed cleanup** — run a periodic Argo Workflow or Lambda-based job reaper that deletes orphaned Jobs older than a threshold, enforced via IRSA-scoped permissions.
+
+---
+
+### Q: Behavioral — Your organization's EKS platform team has just open-sourced an internal Kubernetes operator that became unexpectedly popular, attracting external contributors and production users outside your company. How do you manage the resulting operational, security, and strategic tensions?
+
+**What interviewers want to hear:**
+
+- **Acknowledge the dual mandate**: you now have an internal customer (your org) and an external community; decisions that optimize purely for internal velocity (breaking API changes, closed roadmaps) will alienate contributors and damage trust.
+- **Establish a governance model immediately**: create a CODEOWNERS file, a lightweight RFC process for breaking changes, and a public roadmap; without structure, external PRs stall and contributors churn, which is worse than never open-sourcing.
+- **Security posture hardens**: external users mean CVEs in your operator become public incidents; institute a responsible disclosure policy, enable Dependabot/Renovate for all dependencies, sign releases with cosign, and publish SBOMs — this protects both communities.
+- **Versioning discipline becomes non-negotiable**: adopt semantic versioning with a documented deprecation policy; internal teams often tolerate "just upgrade to main" culture, but external production users cannot.
+- **Align with leadership on investment**: open-source success requires sustained engineering time for reviews, docs, and community management; frame it to leadership as a talent-acquisition and ecosystem-influence investment, not a distraction — but get explicit headcount commitment.
+- **Separate internal fork risk**: if the community roadmap diverges from internal needs, resist the temptation to maintain a private fork; instead, contribute internal features upstream with feature flags, keeping one codebase and preventing the maintenance debt of two.
+- **Reflect on what you'd do differently**: I would have established the governance scaffold before open-sourcing rather than retrofitting it under pressure — a lesson I'd apply to any future contribution.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes service account token hygiene — ensuring short-lived, audience-scoped IRSA tokens are used correctly and legacy long-lived tokens are eliminated across a large multi-team cluster fleet?
+
+**Core design pillars:**
+
+- **Disable automounting of legacy tokens cluster-wide** — set `automountServiceAccountToken: false` as the default in a MutatingWebhookConfiguration that patches all new Pods; override explicitly only for workloads that have a justified need and have been reviewed.
+- **Enforce IRSA adoption via OPA/Gatekeeper** — write a ConstraintTemplate that rejects Pods making AWS API calls (detected via `AWS_ROLE_ARN` env var convention) without a corresponding IRSA annotation on their ServiceAccount; this prevents teams from accidentally embedding static IAM credentials instead.
+- **Audit existing token usage** — use `kubectl get secrets -A | grep kubernetes.io/service-account-token` combined with control-plane audit logs filtering on `serviceaccounts/token` API calls to identify which workloads still consume long-lived tokens; prioritize by call frequency.
+- **Kubernetes 1.24+ bound service account tokens** — EKS 1.24+ no longer auto-creates long-lived Secret-based tokens; validate your fleet is on 1.24+ and that any remaining `type: kubernetes.io/service-account-token` secrets were manually created and have an owner accountable for migrating them.
+- **Token audience and expiry scoping** — for non-IRSA in-cluster consumers (e.g., operators calling the Kubernetes API), use the `TokenRequest` API with explicit `audiences` and `expirationSeconds` ≤ 3600; mount via a projected volume rather than a static secret.
+- **Rotation and revocation visibility** — instrument Prometheus to alert when any Pod mounts a Secret of type `kubernetes.io/service-account-token` created more than 90 days ago; integrate with your secrets management platform to enforce a rotation SLO.
+- **Federated identity for cross-cluster scenarios** — for GitOps agents or multi-cluster operators that need to authenticate to multiple EKS clusters, use EKS Pod Identity (the newer IRSA successor) with cluster-scoped trust policies rather than sharing a single OIDC-bound role across clusters.
