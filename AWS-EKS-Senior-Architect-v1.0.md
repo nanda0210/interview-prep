@@ -8694,3 +8694,60 @@ This is a classic "right tool for the right job" conversation that requires ackn
 - **Token audience and expiry scoping** — for non-IRSA in-cluster consumers (e.g., operators calling the Kubernetes API), use the `TokenRequest` API with explicit `audiences` and `expirationSeconds` ≤ 3600; mount via a projected volume rather than a static secret.
 - **Rotation and revocation visibility** — instrument Prometheus to alert when any Pod mounts a Secret of type `kubernetes.io/service-account-token` created more than 90 days ago; integrate with your secrets management platform to enforce a rotation SLO.
 - **Federated identity for cross-cluster scenarios** — for GitOps agents or multi-cluster operators that need to authenticate to multiple EKS clusters, use EKS Pod Identity (the newer IRSA successor) with cluster-scoped trust policies rather than sharing a single OIDC-bound role across clusters.
+
+
+---
+
+## 🗓️ Added 2026-12-21 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-21 22:22 -->
+
+### Q: A production EKS cluster's pods are intermittently failing with `connection refused` on port 443 when calling the Kubernetes API server from within the cluster, but `kubectl` from your bastion works fine. How do you diagnose and resolve this?
+
+**Key points an interviewer wants to hear:**
+
+- **Distinguish the two paths:** `kubectl` from a bastion hits the public or private API endpoint via the EKS-managed ENI; in-cluster pods hit the `kubernetes` ClusterIP service (default `10.96.0.1:443`), which kube-proxy translates to the same ENI IP — these are distinct network paths that can fail independently.
+- **Check kube-proxy health first:** `kubectl get pods -n kube-system -l k8s-app=kube-proxy` and inspect logs. If kube-proxy is crash-looping or its iptables/ipvs rules are stale, in-cluster API calls fail while bastion access remains unaffected.
+- **Inspect the `kubernetes` service and endpoints:** `kubectl get endpoints kubernetes` must list a valid IP. If it's blank or stale (can happen after a control plane ENI rotation), kube-proxy has nothing to forward to — delete and let the API server re-create it.
+- **Review VPC routing for the control plane ENI:** The cluster's private API endpoint ENI lives in AWS-managed subnets. Verify the worker node's subnet route table can reach those ENIs and that security groups on both the node and the control plane ENI allow egress/ingress on 443.
+- **Check for iptables corruption or CNI interference:** Aggressive CNI plugins (e.g., Calico in certain modes) can interfere with kube-proxy's iptables rules. Run `iptables -t nat -L KUBE-SERVICES | grep kubernetes` on a node to verify the DNAT rule is present and correct.
+- **Correlate with node or CNI upgrades:** A CNI version bump or node AMI rollout that resets iptables without restarting kube-proxy is a frequent root cause. Rolling-restart kube-proxy DaemonSet after any such change.
+- **Resolution path:** Patch kube-proxy to a compatible version, restore missing iptables rules or restart the DaemonSet, verify endpoints, and add a synthetic in-cluster canary test (a CronJob that curls `https://kubernetes.default.svc`) to detect regressions proactively.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes pod security standards (PSS) at scale — ensuring privileged escalation is prevented, host-namespace sharing is controlled, and teams cannot silently bypass policies?
+
+**Key points an interviewer wants to hear:**
+
+- **Adopt PSS via namespace labels as the baseline:** Use the built-in `pod-security.kubernetes.io/enforce`, `/warn`, and `/audit` labels per namespace. Start clusters at `baseline` enforce + `restricted` warn/audit to surface gaps without breaking workloads, then graduate namespaces to `restricted` as teams remediate.
+- **Enforce with Kyverno or OPA/Gatekeeper for custom rules:** PSS covers broad categories but cannot express fine-grained policies (e.g., "only specific privileged namespaces may use `hostNetwork`"). Layer a policy engine for context-aware rules, with separate `ClusterPolicy` objects per concern so violations are individually auditable.
+- **Prevent silent bypass via admission webhook failure policy:** Set webhook `failurePolicy: Fail` in production so that if the policy engine is unavailable, no workload is admitted. Run the webhook with HA (3+ replicas, PodDisruptionBudget) and a dedicated node group with taints to prevent noisy-neighbor eviction.
+- **Scan existing workloads continuously:** Use `kube-bench`, `Trivy operator`, or `Polaris` as in-cluster controllers that emit policy violation events and Prometheus metrics, catching drift on already-admitted workloads and CronJob-created pods that bypass webhook-time enforcement.
+- **Gate at the pipeline level:** Integrate `kyverno cli` or `conftest` in CI so workload manifests are policy-checked before merge, shifting enforcement left and reducing webhook load.
+- **Namespace bootstrapping automation:** When a new namespace is provisioned via GitOps, automatically apply the correct PSS labels and policy exceptions (e.g., approved `privileged` namespaces for monitoring agents) through a Namespace controller or Terraform module, preventing misconfigured namespaces from reaching production.
+- **Exception management:** Provide a formal, audited exception process — a `PolicyException` CRD (Kyverno 1.9+) with an expiry annotation and owner label — so teams can get time-bounded exemptions that are tracked in Git and reviewed quarterly.
+
+---
+
+### Q: Behavioral — Your EKS platform team has just been asked to absorb a legacy workload that "cannot be containerized" by its owners, yet leadership expects it to live alongside EKS workloads in the same operational model. How do you handle this?
+
+**Key points an interviewer wants to hear:**
+
+- **Clarify "cannot be containerized":** In practice this usually means one of: requires a specific kernel module, needs persistent GUI, holds a commercial license tied to a MAC address, or is a Windows service. Each has a different resolution path, so I'd spend time with the workload owners documenting the actual constraints rather than accepting the framing at face value.
+- **Explore bridging options before full rejection:** AWS offers EKS hybrid nodes (GA 2024) for on-prem bare metal, Windows node groups for Windows workloads, and EKS Anywhere for air-gapped environments. Many "cannot containerize" cases are solvable within the EKS ecosystem with the right node configuration.
+- **Propose a sidecar or ambassador pattern:** If the workload can run on EC2 but needs to communicate with EKS services, deploy it on a managed EC2 instance registered in the same VPC, expose it via an internal NLB or VPC Lattice service, and treat it as an external service from the EKS perspective — giving it operational parity (tagging, monitoring, alerting) without forcing containerization.
+- **Define clear operational boundaries:** I'd document what "same operational model" actually means for this workload — which parts of the EKS platform (observability, secrets management, service mesh mTLS) can extend to EC2 via agents, and which cannot. This prevents scope creep and sets realistic expectations with leadership.
+- **Avoid creating a hidden exception that grows:** If we absorb one legacy workload informally, it sets a precedent. I'd formalize a "platform extension" tier with explicit criteria, a support model, and a sunset clause requiring re-evaluation every 12 months.
+- **Communicate trade-offs transparently:** Present leadership with a clear comparison — cost, operational overhead, and risk — of containerizing vs. the bridging approach vs. leaving the workload outside the platform entirely. The decision belongs to leadership, but they need accurate data to make it.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes node and pod-level cost attribution — ensuring per-team, per-environment, and per-workload cloud spend is accurately measured, allocated, and acted upon?
+
+**Key points an interviewer wants to hear:**
+
+- **Label everything consistently from the start:** Define a mandatory label taxonomy (`team`, `env`, `app`, `cost-center`) enforced at admission time by a Kyverno/OPA policy. Labels on pods flow into Kubecost's or OpenCost's allocation model; missing labels result in unallocated spend that is useless for chargebacks.
+- **Deploy OpenCost or Kubecost as the allocation engine:** These tools model CPU, memory, GPU, network, and persistent volume costs per workload using the same AWS pricing APIs as your bill, then expose per-namespace/label aggregations. Integrate with AWS Cost and Usage Report (CUR) for accurate instance pricing including Spot, Savings Plans, and EDP discounts.
+- **Correlate Karpenter node pools with teams:** Create separate Karpenter `NodePool` objects per team or environment with distinct EC2 tags (`kubernetes.io/created-for/pvc/namespace` etc.) so AWS Cost Explorer and CUR can slice node costs before Kubecost's in-cluster allocation, providing a cross-validation point.
+- **Attribute shared platform costs explicitly:** Control-plane costs, monitoring stack, ingress controllers, and CoreDNS are shared. Define a policy for how

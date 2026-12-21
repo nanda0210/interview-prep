@@ -1759,3 +1759,21 @@ _Committed & pushed: yes_
 - How do you think about and implement rate limiting for traffic routed through Gateway API, and what are the trade-offs between doing it at the Gateway layer versus in a service mesh sidecar?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-21 22:22:55
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8358 chars)
+- A production EKS cluster's pods are intermittently failing with `connection refused` on port 443 when calling the Kubernetes API server from within the cluster, but `kubectl` from your bastion works fine. How do you diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes pod security standards (PSS) at scale — ensuring privileged escalation is prevented, host-namespace sharing is controlled, and teams cannot silently bypass policies?
+- Behavioral — Your EKS platform team has just been asked to absorb a legacy workload that "cannot be containerized" by its owners, yet leadership expects it to live alongside EKS workloads in the same operational model. How do you handle this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes node and pod-level cost attribution — ensuring per-team, per-environment, and per-workload cloud spend is accurately measured, allocated, and acted upon?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (5573 chars)
+- How does Gateway API's `GRPCRoute` differ from using `HTTPRoute` with gRPC-specific configuration, and what are the operational trade-offs of each approach?
+- A tenant's `HTTPRoute` suddenly starts returning 404 for all paths after a platform team updates the `Gateway` listener's `allowedRoutes` field. How do you diagnose and resolve this?
+- What is the purpose of Gateway API's `HTTPRoute` `SessionPersistence` policy (experimental), how does it work mechanically, and what are its limitations compared to annotation-based session affinity in classic Ingress?
+- How would you explain and enforce the Gateway API role-based ownership model (infrastructure provider, cluster operator, application developer) in a real organization, and what breaks when these boundaries are violated?
+
+_Committed & pushed: yes_

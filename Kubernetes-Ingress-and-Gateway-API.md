@@ -3945,3 +3945,32 @@ Gateway API itself has no built-in rate-limiting resource in the Standard channe
 - Use mesh-layer rate limiting for internal service-to-service quota enforcement keyed on workload identity.
 - Avoid duplicating the same limits at both layers — cascading limits create confusing 429 responses that are hard to attribute.
 - Always externalise rate-limit counters to a low-latency shared store (Redis Cluster) when the Gateway runs as multiple replicas; in-memory counters give per-pod limits, not global limits, which is a common production misconfiguration.
+
+
+---
+
+## 🗓️ Added 2026-12-21 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-21 22:22 -->
+
+### Q: How does Gateway API's `GRPCRoute` differ from using `HTTPRoute` with gRPC-specific configuration, and what are the operational trade-offs of each approach?
+
+`GRPCRoute` (graduated to Standard in v1.1) is a first-class resource purpose-built for gRPC, with match fields like `service` and `method` that map directly to gRPC's `/<Service>/<Method>` path structure. Using `HTTPRoute` for gRPC is technically possible because gRPC runs over HTTP/2, but you must manually construct path matches (e.g., exact `/com.example.Greeter/SayHello`) and ensure `h2c` or TLS-based HTTP/2 is configured — there is no gRPC-aware validation. `GRPCRoute` gives implementations the semantic signal to enable gRPC-specific features: proper trailers handling, `grpc-status` code mapping in health checks, and accurate observability (e.g., per-method metrics). The trade-off is adoption: not all Gateway API implementations support `GRPCRoute` yet, so check `SupportedFeatures` on `GatewayClass` status before committing. For brownfield migrations, starting with `HTTPRoute` and later migrating to `GRPCRoute` is safer than the reverse. Operationally, `GRPCRoute` status conditions follow the same `Accepted`/`ResolvedRefs` pattern, so tooling is consistent.
+
+---
+
+### Q: A tenant's `HTTPRoute` suddenly starts returning 404 for all paths after a platform team updates the `Gateway` listener's `allowedRoutes` field. How do you diagnose and resolve this?
+
+The most likely cause is that the updated `allowedRoutes` selector (namespace label selector or `Same`/`All` mode) no longer matches the tenant's namespace. Start by inspecting the `HTTPRoute`'s status conditions: a `NotAllowedByListeners` or `NoMatchingParent` reason on the `Accepted` condition confirms the route was detached. Next, verify the namespace labels with `kubectl get ns <tenant-ns> --show-labels` and compare them against the listener's `allowedRoutes.namespaces.selector`. A common mistake is tightening the selector (e.g., adding a new required label) without labeling existing tenant namespaces first. The fix is either to add the missing label to the namespace or to update `allowedRoutes` to re-include it, then confirm the route's `Accepted` condition flips back to `True`. As a preventive measure, enforce namespace labeling via an admission webhook or OPA/Kyverno policy so label drift cannot silently detach routes. Document `allowedRoutes` changes in a change-management process because they are a blast-radius concern affecting all tenants on that listener.
+
+---
+
+### Q: What is the purpose of Gateway API's `HTTPRoute` `SessionPersistence` policy (experimental), how does it work mechanically, and what are its limitations compared to annotation-based session affinity in classic Ingress?
+
+`SessionPersistence` (attached via `BackendLBPolicy` targeting a `Service`) instructs the data plane to route repeated requests from the same client to the same backend pod, using either a cookie (for HTTP) or a header. The policy specifies `type: Cookie` with an `absoluteTimeout`, `idleTimeout`, and an optional cookie name; the Gateway implementation injects a `Set-Cookie` header on the first response and reads it on subsequent requests to pin the connection. Compared to Ingress annotations (`nginx.ingress.kubernetes.io/affinity: cookie`), `SessionPersistence` is implementation-agnostic and version-controlled as a Kubernetes object, enabling GitOps workflows and RBAC. Key limitations: it is still Experimental channel, so the API may change and not all implementations support it; it does not survive pod restarts (the pinned pod may disappear), so backends must still be designed for session loss; and it does not work transparently with traffic splitting — a 90/10 weight split may conflict with sticky routing. Always pair session persistence with graceful termination (`preStop` hooks, `terminationGracePeriodSeconds`) to minimize disruption when pinned pods are drained.
+
+---
+
+### Q: How would you explain and enforce the Gateway API role-based ownership model (infrastructure provider, cluster operator, application developer) in a real organization, and what breaks when these boundaries are violated?
+
+Gateway API's role model assigns `GatewayClass` ownership to infrastructure providers (cloud/platform team), `Gateway` ownership to cluster operators, and `HTTPRoute`/policy ownership to application developers. In practice this maps to RBAC: the platform team has `create/update` on `GatewayClass` and `Gateway`; app teams have `create/update` on `HTTPRoute` within their namespaces but not on `Gateway`. Violations cause predictable failures: if developers can modify `Gateway` listeners they can redirect other tenants' traffic or expose unauthorized ports; if operators can modify `HTTPRoute` they may inadvertently override canary weights or header rules set by CI/CD pipelines. Enforce the model with `ClusterRole`/`RoleBinding` pairs scoped by namespace, and use `AllowedRoutes` on listeners to prevent cross-namespace attachment without explicit grants via `ReferenceGrant`. Add OPA/Kyverno policies to block `parentRef` pointing to `Gateway` resources in namespaces the team does not own. Audit violations with `kubectl auth can-i --list` reviews in security runbooks. The behavioral signal that a boundary is violated is often subtle — an `HTTPRoute` that is `Accepted` but routes to the wrong backend — so automated conformance tests and status-condition monitoring are essential guardrails.
