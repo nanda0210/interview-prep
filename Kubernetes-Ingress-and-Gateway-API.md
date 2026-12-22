@@ -3974,3 +3974,61 @@ The most likely cause is that the updated `allowedRoutes` selector (namespace la
 ### Q: How would you explain and enforce the Gateway API role-based ownership model (infrastructure provider, cluster operator, application developer) in a real organization, and what breaks when these boundaries are violated?
 
 Gateway API's role model assigns `GatewayClass` ownership to infrastructure providers (cloud/platform team), `Gateway` ownership to cluster operators, and `HTTPRoute`/policy ownership to application developers. In practice this maps to RBAC: the platform team has `create/update` on `GatewayClass` and `Gateway`; app teams have `create/update` on `HTTPRoute` within their namespaces but not on `Gateway`. Violations cause predictable failures: if developers can modify `Gateway` listeners they can redirect other tenants' traffic or expose unauthorized ports; if operators can modify `HTTPRoute` they may inadvertently override canary weights or header rules set by CI/CD pipelines. Enforce the model with `ClusterRole`/`RoleBinding` pairs scoped by namespace, and use `AllowedRoutes` on listeners to prevent cross-namespace attachment without explicit grants via `ReferenceGrant`. Add OPA/Kyverno policies to block `parentRef` pointing to `Gateway` resources in namespaces the team does not own. Audit violations with `kubectl auth can-i --list` reviews in security runbooks. The behavioral signal that a boundary is violated is often subtle — an `HTTPRoute` that is `Accepted` but routes to the wrong backend — so automated conformance tests and status-condition monitoring are essential guardrails.
+
+
+---
+
+## 🗓️ Added 2026-12-22 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-22 20:41 -->
+
+### Q: How does Gateway API's `HTTPRoute` `backendRefs` weight field interact with endpoints that become unhealthy during a traffic split, and what are the operational risks?
+
+When a backend in a weighted traffic split has all its endpoints fail health checks, most Gateway implementations redistribute that traffic to healthy backends — but the **redistribution behavior is implementation-defined**, not specified by the Gateway API spec. This creates several operational risks:
+
+- **Silent weight distortion**: A 90/10 canary split may silently become 100/0 if the canary's pods crash, masking the failure and defeating the canary's purpose.
+- **Cascading overload**: If the primary backend absorbs 100% of traffic it was sized for 90%, it may itself become unhealthy, creating a cascade.
+- **No built-in circuit breaker**: Gateway API has no native circuit-breaker resource in the Standard channel; you must rely on `BackendTrafficPolicy` (experimental) or implementation-specific annotations.
+- **Observability gap**: The route status does not reflect endpoint health; you must cross-reference `EndpointSlice` state and data-plane metrics to detect the condition.
+
+Best practice: set explicit PodDisruptionBudgets, monitor per-backend error rates as a separate signal from weight, and use `BackendTrafficPolicy` outlier detection where available to fail-fast rather than silently redistribute.
+
+---
+
+### Q: A team reports that adding a second `Gateway` listener with TLS passthrough (`tls.mode: Passthrough`) on port 443 breaks existing TLS termination on the same port. What is happening and how do you fix it?
+
+A `Gateway` listener is uniquely identified by its **protocol, port, and hostname**. Two listeners on port 443 — one `HTTPS` (terminate) and one `TLS` (Passthrough) — have **incompatible protocols for the same port**, which most implementations reject by marking the conflicting listener with an `Accepted: False` or `Conflicted: True` condition. The underlying reason is that TLS passthrough requires the data plane to route based on SNI before decryption, while TLS termination requires decryption first; a single port cannot do both simultaneously for overlapping hostnames. Resolution steps:
+
+1. **Inspect listener status**: `kubectl get gateway <name> -o jsonpath='{.status.listeners}'` to identify which listener is marked conflicted.
+2. **Separate by hostname**: If the hostnames are distinct and non-overlapping, some implementations allow both on port 443 — verify your implementation's support matrix.
+3. **Separate by port**: Move the passthrough listener to a dedicated port (e.g., 8443) if hostname separation is not viable.
+4. **Separate Gateways**: Use distinct `Gateway` objects so each gets its own load balancer IP and there is no port collision at all.
+
+Always consult the `GatewayClass`'s `SupportedFeatures` and your implementation's docs before mixing protocol modes on a single port.
+
+---
+
+### Q: What are the mechanics and pitfalls of using `HTTPRoute` header-based matching for A/B testing, and how does it interact with caching layers in front of the Gateway?
+
+Header-based routing (e.g., matching `X-Variant: B`) in `HTTPRoute` is deterministic and stateless at the Gateway layer — the Gateway evaluates headers on every request and forwards to the matching backend. Key pitfalls:
+
+- **CDN/proxy cache keying**: If a CDN or reverse-proxy cache sits in front of the Gateway and does not include the routing header in its cache key, all users may receive whichever variant was first cached, regardless of their header. Fix by configuring `Vary: X-Variant` on responses and ensuring the CDN respects it.
+- **Precedence with other matches**: An `HTTPRoute` rule with both a path match and a header match is more specific than a path-only rule, but within the same specificity tier the first rule in the list wins. Ordering mistakes cause the A/B header rule to never be reached.
+- **Header injection by clients**: Unless the header is stripped and re-injected by a trusted component (e.g., a `RequestHeaderModifier` filter upstream), clients can self-select variants, undermining experiment integrity.
+- **Missing header fallback**: Requests without the variant header fall through to the next matching rule; ensure the default backend rule exists and is ordered last.
+- **Session consistency**: Header-based routing alone provides no session stickiness; combine with `SessionPersistence` or a cookie-injection filter to avoid users switching variants mid-session.
+
+---
+
+### Q: How would you debug and resolve a situation where a `Gateway` object is stuck in `Programmed: False` with reason `AddressNotAssigned` for an extended period after creation?
+
+`AddressNotAssigned` means the data-plane infrastructure (typically a cloud load balancer) has not been provisioned or has not returned an IP/hostname yet. Debugging steps:
+
+1. **Controller logs**: Check the Gateway controller (e.g., `kubectl logs -n <controller-ns> -l app=<controller>`) for cloud API errors — common causes are exhausted Elastic IP quota, missing IAM permissions, or subnet/annotation misconfiguration.
+2. **Backing Service**: Most implementations create a `Service` of type `LoadBalancer` for the Gateway. Find it via `kubectl get svc -n <gateway-ns>` and inspect its `status.loadBalancer`; if it too shows no ingress, the cloud controller manager is the failing component.
+3. **Events**: `kubectl describe gateway <name>` and `kubectl describe svc <backing-svc>` for cloud-controller events (quota errors, subnet errors, etc.).
+4. **`infrastructure.annotations`**: Missing required annotations (e.g., `service.beta.kubernetes.io/aws-load-balancer-subnets`) cause provisioning to stall silently on some clouds.
+5. **GatewayClass status**: Confirm the `GatewayClass` itself is `Accepted: True`; a misconfigured or uninstalled controller leaves all Gateways in this state.
+6. **Quota and limits**: Check cloud-provider LB quotas; in large clusters, hitting the limit causes new Gateways to queue indefinitely.
+
+Resolution depends on root cause: fix IAM/quota/annotation issues, then delete and recreate the backing Service if the controller does not self-heal, or force a reconcile by adding a no-op annotation to the Gateway object.

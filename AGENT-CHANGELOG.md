@@ -1777,3 +1777,21 @@ _Committed & pushed: yes_
 - How would you explain and enforce the Gateway API role-based ownership model (infrastructure provider, cluster operator, application developer) in a real organization, and what breaks when these boundaries are violated?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-22 20:41:34
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8249 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes egress traffic control — ensuring pods cannot exfiltrate data or reach unintended external endpoints at scale?
+- A production EKS cluster's pods are intermittently failing with `no route to host` errors when calling AWS service endpoints, but AWS API calls from EC2 instances in the same VPC succeed. How do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes cluster upgrade safety — ensuring zero-downtime upgrades across a fleet of clusters with heterogeneous workloads?
+- Behavioral — Your EKS platform team is delivering a fully managed internal Kubernetes platform, but you discover that three senior engineers are spending 80% of their time on reactive toil — manually resolving node issues, certificate rotations, and stuck pods — leaving no capacity for strategic improvements. How do you address this?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (6337 chars)
+- How does Gateway API's `HTTPRoute` `backendRefs` weight field interact with endpoints that become unhealthy during a traffic split, and what are the operational risks?
+- A team reports that adding a second `Gateway` listener with TLS passthrough (`tls.mode: Passthrough`) on port 443 breaks existing TLS termination on the same port. What is happening and how do you fix it?
+- What are the mechanics and pitfalls of using `HTTPRoute` header-based matching for A/B testing, and how does it interact with caching layers in front of the Gateway?
+- How would you debug and resolve a situation where a `Gateway` object is stuck in `Programmed: False` with reason `AddressNotAssigned` for an extended period after creation?
+
+_Committed & pushed: yes_

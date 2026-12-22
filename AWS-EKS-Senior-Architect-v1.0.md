@@ -8751,3 +8751,70 @@ This is a classic "right tool for the right job" conversation that requires ackn
 - **Deploy OpenCost or Kubecost as the allocation engine:** These tools model CPU, memory, GPU, network, and persistent volume costs per workload using the same AWS pricing APIs as your bill, then expose per-namespace/label aggregations. Integrate with AWS Cost and Usage Report (CUR) for accurate instance pricing including Spot, Savings Plans, and EDP discounts.
 - **Correlate Karpenter node pools with teams:** Create separate Karpenter `NodePool` objects per team or environment with distinct EC2 tags (`kubernetes.io/created-for/pvc/namespace` etc.) so AWS Cost Explorer and CUR can slice node costs before Kubecost's in-cluster allocation, providing a cross-validation point.
 - **Attribute shared platform costs explicitly:** Control-plane costs, monitoring stack, ingress controllers, and CoreDNS are shared. Define a policy for how
+
+
+---
+
+## 🗓️ Added 2026-12-22 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-22 20:40 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes egress traffic control — ensuring pods cannot exfiltrate data or reach unintended external endpoints at scale?
+
+**Model Answer:**
+
+A layered egress control strategy combines multiple enforcement points:
+
+- **NetworkPolicy (baseline):** Default-deny all egress at the namespace level via a Cilium or Calico CNI that supports FQDN-based egress policies, allowing only explicitly whitelisted CIDRs and DNS names per workload.
+- **AWS-native controls:** Route all pod egress through a NAT Gateway or, preferably, an AWS Network Firewall in a centralized inspection VPC. Use VPC route tables to funnel egress subnets through the firewall, where Suricata-compatible domain and IP rules enforce approved destinations.
+- **DNS-layer enforcement:** Deploy a filtering DNS resolver (e.g., Route 53 Resolver DNS Firewall) that blocks resolution of non-approved domains before a TCP connection is even attempted, providing a lightweight first line of defense.
+- **Service-level controls:** For workloads that must call AWS APIs, use VPC Interface Endpoints and SCPs/resource-based policies that restrict access to only the account's own resources, preventing cross-account exfiltration via AWS APIs.
+- **Observability:** Enable VPC Flow Logs with Athena or Security Lake queries to detect anomalous egress patterns; feed into GuardDuty for automated threat detection.
+- **Policy-as-code:** Encode approved egress rules in Helm values or CRD manifests managed via GitOps; OPA/Gatekeeper admission webhooks reject NetworkPolicy objects that would open egress broader than the namespace's allowed CIDR list.
+- **Trade-off awareness:** FQDN-based policies require DNS interception and add latency; AWS Network Firewall adds cost (~$0.065/GB inspected); balance inspection depth against throughput requirements.
+
+---
+
+### Q: A production EKS cluster's pods are intermittently failing with `no route to host` errors when calling AWS service endpoints, but AWS API calls from EC2 instances in the same VPC succeed. How do you systematically diagnose and resolve this?
+
+**Model Answer:**
+
+The asymmetry between pod and EC2 behavior immediately points to a Kubernetes or CNI-layer networking issue rather than a VPC routing problem. Systematic diagnosis:
+
+1. **Confirm the scope:** Determine if the failure is specific to certain nodes, namespaces, or IP families (IPv4/IPv6). `no route to host` (ICMP unreachable or TCP RST) differs from `i/o timeout` — it implies the packet is reaching *something* that actively rejects it.
+2. **Check Security Groups for Pods (SGP):** If pods use SGP, verify the pod's assigned security group allows egress to the target endpoint (VPC Interface Endpoint or public IP). SGP rules are independent of the node's security group, which is why EC2 succeeds but pods don't.
+3. **VPC Interface Endpoint policies:** If the target is a VPC endpoint (e.g., `com.amazonaws.us-east-1.s3`), check the endpoint's resource-based policy — it may allow the node's IAM role but not the pod's IRSA role if the policy uses `aws:PrincipalArn` conditions.
+4. **CNI secondary IP exhaustion:** On VPC CNI, if the node's ENI pool is exhausted, new pods get assigned IPs that don't yet have the correct route table entries propagated. Check `kubectl describe node` for `vpc.amazonaws.com/pod-eni` capacity and `aws-node` DaemonSet logs.
+5. **Kubernetes Network Policy conflicts:** A deny-all egress NetworkPolicy with a missing CIDR exception for the endpoint IP can produce `no route to host` via Calico/Cilium drop rules.
+6. **Resolution:** Correct the SGP egress rule, update the VPC endpoint policy to include the pod's IRSA principal, or patch the NetworkPolicy CIDR allowlist. After fix, verify with `kubectl exec` + `curl -v` from the affected pod and confirm VPC Flow Logs show ACCEPT for the pod's ENI.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes cluster upgrade safety — ensuring zero-downtime upgrades across a fleet of clusters with heterogeneous workloads?
+
+**Model Answer:**
+
+Cluster upgrades are the highest-risk routine operation on EKS; a fleet-wide strategy requires multiple safety layers:
+
+- **Version skew policy:** Enforce a maximum one-minor-version lag between control plane and data plane via policy (OPA or internal tooling). Track upgrade readiness in a CMDB or Backstage plugin per cluster.
+- **Pre-upgrade validation pipeline:** Before any upgrade, run automated checks: deprecated API scan (`pluto`, `kubent`), PodDisruptionBudget coverage audit, Webhook compatibility check (ensure admission webhooks support the new API server version), and add-on compatibility matrix (AWS CNI, CoreDNS, kube-proxy, Karpenter compatible versions).
+- **Phased rollout:** Upgrade control plane first (EKS manages this with ~5-minute API server unavailability). Then upgrade node groups in waves — start with non-production, then canary production nodes (5% of capacity), monitor for 24–48 hours, then proceed.
+- **Managed node group rolling update:** Use `aws eks update-nodegroup-version` with `--update-config maxUnavailable=1` and ensure PDBs are honored. For Karpenter-managed nodes, cordon/drain old nodes via `kubectl annotate node ... karpenter.sh/do-not-disrupt=true` during sensitive periods.
+- **Rollback strategy:** EKS control plane downgrades are not supported; rollback mitigation is blue/green cluster swap — maintain a parallel cluster at the old version, shift traffic via weighted DNS or ALB listener rules, and decommission after validation.
+- **Add-on sequencing:** Upgrade AWS-managed add-ons *after* control plane upgrade but *before* workload node rotation to avoid CNI/kube-proxy version skew that can cause pod connectivity issues.
+- **Behavioral guardrail:** Require a Change Advisory Board (CAB) approval gate with a 72-hour bake period for each cluster tier before fleet-wide rollout automation proceeds.
+
+---
+
+### Q: Behavioral — Your EKS platform team is delivering a fully managed internal Kubernetes platform, but you discover that three senior engineers are spending 80% of their time on reactive toil — manually resolving node issues, certificate rotations, and stuck pods — leaving no capacity for strategic improvements. How do you address this?
+
+**Model Answer:**
+
+This is a classic toil-vs.-engineering investment problem that, left unaddressed, leads to burnout and platform stagnation. My approach:
+
+- **Quantify and categorize the toil first:** Have the team log every reactive task for two weeks with estimated time and root cause. This creates an objective inventory (e.g., "node NotReady: 8 hours/week, root cause: NTP drift + stale AMIs") that justifies engineering investment to leadership.
+- **Automate the highest-frequency items immediately:** Node NotReady recovery → automate with AWS Systems Manager Automation runbooks or a custom operator that cordon/drains/replaces unhealthy nodes. Certificate rotation → enable EKS managed certificate rotation and automate cert-manager renewal alerts. Stuck pods/finalizers → build a lightweight controller that detects pods stuck in Terminating >10 minutes and pages + auto-remediates with audit logging.
+- **Establish a toil budget:** Formally cap reactive toil at 30% of team capacity (SRE model). Any toil exceeding the cap becomes a P1 engineering project with dedicated sprint allocation — not an ongoing manual burden.
+- **Invest in self-service and runbooks:** Many reactive requests come from application teams. Build self-service tooling (e.g., a Slack bot or internal portal) for common operations and publish runbooks so L1 support or the application team resolves issues without escalating to platform engineers.
+- **Instrument for prevention:** Add proactive monitoring (node age, certificate expiry, PodDisruptionBudget violations, quota headroom) with alerting that fires *before* incidents occur, shifting the team from reactive firefighting to proactive remediation.
+- **Communicate the trade-off to leadership:** Present data showing that eliminating X hours of toil per week yields Y sprints
