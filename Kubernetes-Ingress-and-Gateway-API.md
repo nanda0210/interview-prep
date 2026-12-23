@@ -4032,3 +4032,32 @@ Header-based routing (e.g., matching `X-Variant: B`) in `HTTPRoute` is determini
 6. **Quota and limits**: Check cloud-provider LB quotas; in large clusters, hitting the limit causes new Gateways to queue indefinitely.
 
 Resolution depends on root cause: fix IAM/quota/annotation issues, then delete and recreate the backing Service if the controller does not self-heal, or force a reconcile by adding a no-op annotation to the Gateway object.
+
+
+---
+
+## 🗓️ Added 2026-12-23 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-23 20:27 -->
+
+### Q: How does Gateway API's `HTTPRoute` handle cross-namespace backend references, and what are the exact steps required to make them work securely?
+
+By default, an `HTTPRoute` can only reference `Services` in its own namespace. To reference a backend in a different namespace, two things must be true simultaneously: the `HTTPRoute`'s `backendRef` must specify the target `namespace`, **and** a `ReferenceGrant` must exist in the *target* namespace explicitly permitting that cross-namespace reference. The `ReferenceGrant` names both the source kind/namespace (e.g., `HTTPRoute` in `team-a`) and the target resource kind (e.g., `Service`). Without the `ReferenceGrant`, the implementation must behave as if the backend does not exist and set a `ResolvedRefs: False` condition on the route — it must never silently forward traffic nor expose an error that leaks the existence of the target service. Common operational pitfalls include: forgetting to scope `ReferenceGrant` to specific resource names (the `spec.to.name` field is optional but strongly recommended for least-privilege), deleting the grant while traffic is live (which immediately breaks routing), and confusing the namespace of the grant (it always lives in the *target* namespace, not the source). Platform teams should enforce `ReferenceGrant` lifecycle via GitOps and audit them periodically, since they are the primary cross-namespace trust boundary in Gateway API.
+
+---
+
+### Q: A cluster runs multiple Gateway API implementations (e.g., Istio and Envoy Gateway installed side by side). What problems arise, and how do you isolate them?
+
+Each implementation watches its own `GatewayClass` (identified by `spec.controllerName`), so coexistence is architecturally supported — but several subtle problems emerge in practice. First, both controllers subscribe to the same CRDs; if either has a webhook or a defaulting mutation, they can race and overwrite each other's status fields or annotations on shared objects. Second, if a `Gateway` or `HTTPRoute` accidentally references a `GatewayClass` owned by the wrong controller, traffic silently goes to the unintended data plane, which is very hard to detect without checking `status.conditions`. Third, RBAC and admission webhooks installed by each implementation may conflict — for example, both registering a `ValidatingWebhookConfiguration` for `gateways.gateway.networking.k8s.io` with overlapping selectors. Mitigation strategies: use strict `namespaceSelector` on webhooks, label `GatewayClass` objects distinctly, monitor `status.controllerName` on accepted `Gateways`, and use separate namespaces for each implementation's control-plane workloads. Regularly audit which controller has set `Accepted: True` on each `GatewayClass` to detect ownership drift.
+
+---
+
+### Q: What is Gateway API's `InfrastructureParameters` (or `parametersRef`) on a `GatewayClass`, and what are the design trade-offs of using it versus implementation-specific annotations?
+
+`GatewayClass.spec.parametersRef` allows an infrastructure provider to point to an arbitrary CRD (e.g., a provider-specific `GatewayConfig` object) that carries implementation-specific tuning — things like load-balancer tier, autoscaling settings, or network topology — without polluting the core `Gateway` or `HTTPRoute` resources with vendor annotations. The key trade-off is portability versus expressiveness: using `parametersRef` keeps the standard resources clean and signals clearly that the extra config is implementation-specific, whereas annotations on `Gateway` objects tend to sprawl, are harder to validate, and couple application teams to infrastructure details. Operationally, `parametersRef` objects can be namespace-scoped or cluster-scoped (the `namespace` field is optional), and the controller must report `ResolvedRefs: False` on the `GatewayClass` if the referenced object is missing or malformed — making misconfiguration visible. A common pitfall is that updating `parametersRef` does not automatically re-trigger reconciliation of existing `Gateway` objects in all implementations; teams should verify their controller's watch semantics. For GitOps workflows, the `parametersRef` target object should be managed in the same PR as `GatewayClass` to avoid a window where the class is accepted but its parameters are absent.
+
+---
+
+### Q: Describe how you would implement and validate mutual TLS (mTLS) between the Gateway and upstream backends using Gateway API, and what operational gaps exist today.
+
+`BackendTLSPolicy` (GA in v1.3) is the standard mechanism: it attaches to a `Service` via `targetRef` and specifies a `tls.caCertificateRefs` pointing to a `ConfigMap` holding the CA that signed the backend's certificate, plus optionally a `tls.hostname` for SNI. When the Gateway data plane establishes a connection to the backend it will verify the backend's certificate against that CA — this is one-way TLS (Gateway→backend). True mTLS (backend also verifies the Gateway's client cert) requires the Gateway to present a client certificate, which is **not yet standardized** in the core API; implementations handle it through `parametersRef` or proprietary annotations, making it a current portability gap. To validate the policy is active, check `BackendTLSPolicy` status conditions (`Accepted`, `ResolvedRefs`) and use the data plane's access logs or a sidecar `tcpdump` to confirm TLS handshake completion. Common operational pitfalls: the `ConfigMap` must exist in the same namespace as the `Service` (not the `HTTPRoute`'s namespace), CA rotation requires updating the `ConfigMap` and confirming the controller reloads it without a Gateway restart, and wildcard SANs in backend certs may not be validated consistently across implementations. Teams should include a backend TLS handshake failure alert (distinct from HTTP 502 alerts) in their observability stack because mTLS failures surface identically to network-level connection refusals.

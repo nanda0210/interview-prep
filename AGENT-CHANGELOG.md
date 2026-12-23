@@ -1795,3 +1795,21 @@ _Committed & pushed: yes_
 - How would you debug and resolve a situation where a `Gateway` object is stuck in `Programmed: False` with reason `AddressNotAssigned` for an extended period after creation?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-23 20:27:55
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8153 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes multi-cluster service discovery and traffic routing — ensuring services can reliably call each other across cluster boundaries without hardcoding endpoints?
+- A production EKS cluster's pods are intermittently failing with `etcdserver: request timed out` errors surfacing through the Kubernetes API server — how do you systematically diagnose and remediate this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes cluster-wide cost optimization through Spot and mixed instance-type node pools — ensuring reliability guarantees are met while maximizing cost savings?
+- Behavioral — Your EKS platform team has successfully built and operated a shared multi-tenant cluster platform, and leadership now asks you to present a 12-month roadmap. How do you structure the roadmap and prioritize competing investments?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (6046 chars)
+- How does Gateway API's `HTTPRoute` handle cross-namespace backend references, and what are the exact steps required to make them work securely?
+- A cluster runs multiple Gateway API implementations (e.g., Istio and Envoy Gateway installed side by side). What problems arise, and how do you isolate them?
+- What is Gateway API's `InfrastructureParameters` (or `parametersRef`) on a `GatewayClass`, and what are the design trade-offs of using it versus implementation-specific annotations?
+- Describe how you would implement and validate mutual TLS (mTLS) between the Gateway and upstream backends using Gateway API, and what operational gaps exist today.
+
+_Committed & pushed: yes_

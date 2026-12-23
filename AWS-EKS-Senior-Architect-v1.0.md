@@ -8818,3 +8818,67 @@ This is a classic toil-vs.-engineering investment problem that, left unaddressed
 - **Invest in self-service and runbooks:** Many reactive requests come from application teams. Build self-service tooling (e.g., a Slack bot or internal portal) for common operations and publish runbooks so L1 support or the application team resolves issues without escalating to platform engineers.
 - **Instrument for prevention:** Add proactive monitoring (node age, certificate expiry, PodDisruptionBudget violations, quota headroom) with alerting that fires *before* incidents occur, shifting the team from reactive firefighting to proactive remediation.
 - **Communicate the trade-off to leadership:** Present data showing that eliminating X hours of toil per week yields Y sprints
+
+
+---
+
+## 🗓️ Added 2026-12-23 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-23 20:27 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes multi-cluster service discovery and traffic routing — ensuring services can reliably call each other across cluster boundaries without hardcoding endpoints?
+
+**Key points an interviewer wants to hear:**
+
+- **Federated service discovery options:** AWS Cloud Map with ExternalDNS syncing Kubernetes Service/Ingress records provides a managed, cross-cluster DNS layer; alternatively, a service mesh control plane (Istio with Admiralty, or Linkerd multicluster) federates service endpoints across clusters via gateway mirrors.
+- **EKS-native approach:** Use AWS VPC Lattice (now GA) to register EKS Services as Lattice targets; pods in any cluster or VPC in the same account/org can reach them via stable DNS names (`<service>.<namespace>.svc.lattice.aws`) without VPC peering complexity.
+- **Traffic routing tiers:** Distinguish intra-region (VPC peering + Lattice or mesh) from cross-region (Global Accelerator or Route 53 latency/failover records backed by ALBs per cluster).
+- **GitOps enforcement:** ServiceExport/ServiceImport CRDs (KEP-1645 / `mcs-api`) combined with a multi-cluster controller (Submariner, Liqo) provide a Kubernetes-native abstraction; policy-as-code gates which namespaces may export services.
+- **Observability:** Instrument inter-cluster calls with distributed tracing (X-Ray or Jaeger) and emit per-route latency/error metrics; alert on cross-cluster error-rate SLOs independently from intra-cluster ones.
+- **Failure isolation:** Implement client-side timeouts, retries with jitter, and circuit breakers (Envoy via mesh or resilience4j in-app) so a degraded remote cluster causes graceful fallback, not cascading failure.
+- **Security:** Cross-cluster mTLS (SPIFFE/SPIRE issuing SVID certs scoped to workload identity) ensures service-to-service calls are authenticated even when traversing VPC boundaries.
+
+---
+
+### Q: A production EKS cluster's pods are intermittently failing with `etcdserver: request timed out` errors surfacing through the Kubernetes API server — how do you systematically diagnose and remediate this?
+
+**Systematic diagnosis:**
+
+1. **Control plane metrics (CloudWatch Container Insights / EKS control plane logs):** Check `etcd_server_proposals_failed_total`, `etcd_disk_wal_fsync_duration_seconds`, and `etcd_network_peer_round_trip_time_seconds` — elevated fsync latency (>10 ms p99) or peer RTT spikes pinpoint I/O or network issues on etcd hosts.
+2. **API server audit logs:** Correlate timeout timestamps with specific verbs/resources; heavy `LIST` operations (e.g., a misconfigured controller doing un-paginated full resource lists) can saturate etcd read bandwidth and trigger timeouts for unrelated callers.
+3. **API Priority and Fairness (APF):** Inspect `flowcontrol.apiserver.k8s.io` FlowSchema/PriorityLevelConfiguration objects; a single high-volume client exhausting a priority level starves other callers — `apiserver_flowcontrol_rejected_requests_total` confirms this.
+4. **Compaction and defragmentation lag:** EKS manages etcd, but object count bloat (CRD instances, events, leaked secrets) increases compaction time — check object counts via `kubectl get --all-namespaces` aggregations and prune stale resources.
+
+**Remediation:**
+
+- Throttle or fix misbehaving controllers (add `--watch-cache`, paginate LISTs, set `resourceVersion` to avoid full re-lists).
+- Create targeted APF FlowSchemas to isolate noisy clients into their own priority level with appropriate concurrency shares.
+- For object bloat: enforce object count quotas per namespace, enable `--event-ttl` pruning, and clean up orphaned CRD instances via ownerReference audits.
+- Engage AWS Support to review etcd host I/O metrics if fsync latency is confirmed elevated — this may require a control plane migration to healthier underlying infrastructure.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes cluster-wide cost optimization through Spot and mixed instance-type node pools — ensuring reliability guarantees are met while maximizing cost savings?
+
+**Key points an interviewer wants to hear:**
+
+- **Karpenter NodePool/NodeClass design:** Define multiple NodePools differentiated by workload class (stateless/stateful/batch); stateless pools specify `capacityType: [spot, on-demand]` with a broad `instanceCategory` list (m, c, r families, multiple generations) so Karpenter has maximum Spot diversification to minimize interruption risk.
+- **Interruption handling:** Enable Karpenter's native Spot interruption handling (watches EC2 Spot interruption notices via EventBridge/SQS) to cordon and drain nodes 2 minutes before reclaim; pair with PodDisruptionBudgets and `minReadySeconds` on Deployments to ensure zero-downtime drains.
+- **Workload placement contracts:** Stateful workloads (databases, Kafka consumers with local state) and singleton operators pin to on-demand via `karpenter.sh/capacity-type: on-demand` node selectors; batch/ML training jobs tolerate Spot with checkpoint-restart logic.
+- **Bin-packing vs. availability trade-off:** Set `consolidationPolicy: WhenUnderutilized` with a `consolidateAfter` delay tuned per environment (aggressive in dev, conservative in prod) to reclaim idle capacity without churning production pods.
+- **Cost attribution feedback loop:** Tag NodePools with cost-center labels; feed Kubecost or AWS Cost and Usage Report + container cost allocation into a weekly FinOps review so teams see Spot savings and adjust their PDB/topology-spread configs accordingly.
+- **Savings Plans layering:** Reserve a baseline of on-demand capacity with Compute Savings Plans covering the minimum steady-state fleet; Spot covers burst — this hybrid typically achieves 50–70% compute cost reduction while keeping p99 availability SLOs.
+- **Guardrails:** OPA/Kyverno policies reject NodePool definitions that set `capacityType: spot` for namespaces flagged as `criticality: high` without a corresponding on-demand fallback pool, preventing accidental Spot-only critical workload placement.
+
+---
+
+### Q: Behavioral — Your EKS platform team has successfully built and operated a shared multi-tenant cluster platform, and leadership now asks you to present a 12-month roadmap. How do you structure the roadmap and prioritize competing investments?
+
+**Key points an interviewer wants to hear:**
+
+- **Start with signal, not assumptions:** Before writing a single roadmap item, aggregate data from three sources — platform SLO/error-budget reports (what is breaking?), tenant satisfaction surveys (what is painful?), and security/compliance gap assessments (what is risky?). The roadmap defends itself with evidence.
+- **Four investment buckets:** Frame work in four categories — *Reliability* (reduce toil, improve SLOs), *Security & Compliance* (close audit gaps, zero-trust progression), *Developer Experience* (self-service, faster onboarding), and *Cost Efficiency* (rightsizing, Spot adoption). Leadership can then make explicit trade-off decisions rather than leaving them implicit in a flat priority list.
+- **Now / Next / Later horizon:** Quarters 1–2 address high-severity reliability and security debt (non-negotiable, risk-driven). Quarters 3–4 deliver the highest-ROI developer experience investments (adoption-driving). Year 2 seeds strategic bets (multi-cluster federation, platform API abstraction layer).
+- **Dependency and risk mapping:** Call out items blocked by external teams (networking, security, finance approvals) explicitly; show contingency paths so leadership understands schedule risks before they materialize.
+- **Measurable outcomes, not outputs:** Each roadmap item pairs with a success metric — not "implement VPA" but "reduce OOMKill incidents by 60% and CPU over-provisioning by 30% by Q3." This makes quarterly reviews honest.
+- **Socialization loop:** Share the draft with tenant team leads and the security team before presenting to leadership; incorporating their feedback publicly demonstrates platform-team-as-
