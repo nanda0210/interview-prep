@@ -8882,3 +8882,60 @@ This is a classic toil-vs.-engineering investment problem that, left unaddressed
 - **Dependency and risk mapping:** Call out items blocked by external teams (networking, security, finance approvals) explicitly; show contingency paths so leadership understands schedule risks before they materialize.
 - **Measurable outcomes, not outputs:** Each roadmap item pairs with a success metric — not "implement VPA" but "reduce OOMKill incidents by 60% and CPU over-provisioning by 30% by Q3." This makes quarterly reviews honest.
 - **Socialization loop:** Share the draft with tenant team leads and the security team before presenting to leadership; incorporating their feedback publicly demonstrates platform-team-as-
+
+
+---
+
+## 🗓️ Added 2026-12-24 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-24 20:28 -->
+
+### Q: A production EKS cluster's pods are intermittently failing with `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` errors or receiving expired credentials from IRSA, even though the IAM role trust policy and service account annotations appear correct. How do you systematically diagnose and resolve this?
+
+**Key diagnostic steps and resolution:**
+
+- **Verify IRSA chain end-to-end:** Confirm the pod's service account has the correct `eks.amazonaws.com/role-arn` annotation, the IRSA webhook (`pod-identity-webhook`) is running and healthy, and the pod spec contains the injected `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN` env vars — if these are absent, the webhook is not mutating the pod (check webhook `failurePolicy` and namespace selector).
+- **Token projection health:** Check that the projected `ServiceAccountToken` volume is mounted and that the token file is non-empty; expiry issues surface when the kubelet token rotation loop is behind — verify kubelet logs and that the node's clock is in sync (NTP/chrony).
+- **OIDC provider trust:** Confirm the cluster's OIDC issuer URL in the IAM role trust policy exactly matches `aws eks describe-cluster --query "cluster.identity.oidc.issuer"` — a trailing slash mismatch or a stale OIDC provider thumbprint causes `InvalidIdentityToken` failures that manifest as credential errors.
+- **Pod Identity Agent alternative:** If using EKS Pod Identity (the newer IRSA replacement), verify the `eks-pod-identity-agent` DaemonSet pods are running on every node and that the `EKS_POD_IDENTITY_AGENT_ENDPOINT` env var is injected correctly; agent crashes produce exactly these symptoms.
+- **SDK retry/clock skew:** `RequestExpired` during STS `AssumeRoleWithWebIdentity` can appear as credential fetch failures — confirm node NTP synchronization and that the AWS SDK's retry budget isn't exhausted by upstream throttling (`sts:AssumeRoleWithWebIdentity` has per-role rate limits).
+- **Resolution pattern:** Rotate the service account token manually (`kubectl create token`), re-roll the deployment, and add alerting on `aws_sdk_go_requests_total{error="InvalidIdentityToken"}` or equivalent in your observability stack.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes control plane API audit log–based threat detection at scale — ensuring security events are actionable without overwhelming teams with noise?
+
+**Architecture and enforcement strategy:**
+
+- **Enable and ship audit logs centrally:** Enable EKS control plane audit logging to CloudWatch Logs and stream to a SIEM (e.g., OpenSearch, Splunk, Datadog) or Amazon Security Lake via Firehose; set log retention based on compliance requirements (typically 90–365 days).
+- **Define a threat signal taxonomy:** Distinguish high-fidelity signals (exec into pods, `secrets` GET by unexpected principals, RBAC escalation, anonymous auth attempts, wildcard `*` verb usage) from low-fidelity noise (routine controller reconciliation loops) — build separate detection rules for each tier.
+- **Suppress controller noise at ingest:** Pre-filter audit events by `userAgent` (drop `kube-controller-manager`, `kube-scheduler`, known operators) and `verb=watch` list events before they reach alerting pipelines; this reduces volume by 80–95% while preserving forensic completeness in cold storage.
+- **Automated detection rules:** Implement CloudWatch Metric Filters or SIEM rules for: `exec/attach` on privileged namespaces, `serviceaccounts/token` create by non-system users, any request by `system:anonymous`, and `clusterrolebindings` mutations outside GitOps pipelines.
+- **Correlate with Falco/GuardDuty:** Pair control plane audit signals with EKS runtime threat detection (GuardDuty EKS Protection or Falco) to correlate API-plane events with node-level syscall anomalies — a `kubectl exec` followed by a reverse shell syscall is a confirmed incident, not a hypothesis.
+- **Operationalize with runbooks:** Every alert maps to a runbook stored in the platform wiki; on-call SLAs distinguish P1 (live credential exfiltration) from P3 (unusual but non-malicious API pattern) to prevent alert fatigue from killing the program.
+
+---
+
+### Q: Behavioral — Your EKS platform team has just completed migrating 60 teams onto a new shared cluster architecture, but three months later a post-incident review reveals that two major outages were caused by noisy-neighbor resource exhaustion originating from a single tenant. How do you lead the retrospective and prevent recurrence?
+
+**Strong response framework:**
+
+- **Lead a blameless retrospective:** Focus the review on systemic gaps rather than the offending team — the question is why the platform allowed unbounded resource consumption, not who caused it; this preserves psychological safety and honest root-cause analysis.
+- **Identify the control gaps:** Likely findings include: missing or unenforced `ResourceQuota`/`LimitRange` on the offending namespace, no namespace-level burst throttling, shared node pools without tenant isolation, and insufficient platform-level dashboards to detect runaway consumption before impact.
+- **Define tiered remediation:** Immediate — apply enforced quotas and priority classes to all tenant namespaces retroactively; short-term — implement Karpenter node pool isolation for Tier-1 tenants; long-term — build a self-service quota request workflow with approval gates so quota increases require explicit review.
+- **Instrumentation as a forcing function:** Add per-namespace resource saturation alerts (CPU/memory request ratio > 85% of quota) and expose a tenant-facing dashboard so teams self-police before they hit limits; visibility changes behavior.
+- **Communicate changes transparently:** Send a platform bulletin to all 60 teams explaining the new controls, the rationale, and the migration path — teams that feel blindsided by quota enforcement become adversaries; teams that understand the why become collaborators.
+- **Measure success:** Track time-to-detect noisy-neighbor incidents and cross-tenant impact events as platform KPIs in subsequent quarters; present trend data to leadership to demonstrate the retrospective produced durable improvement.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes admission control policy-as-code at scale — ensuring policy coverage is comprehensive, testable, and doesn't become a delivery bottleneck?
+
+**Architecture and enforcement strategy:**
+
+- **Policy engine selection:** Deploy either Kyverno or OPA/Gatekeeper as the admission webhook layer; prefer Kyverno for Kubernetes-native teams (policies are CRDs with familiar syntax) and Gatekeeper/Rego for organizations with existing OPA investment — either must run in HA (3+ replicas) with `failurePolicy: Fail` only on namespaces that have passed policy bootstrapping.
+- **Policy-as-code in GitOps:** Store all policies in a central Git repository managed by the platform team; use ArgoCD or Flux to synchronize policy CRDs to all clusters — policy changes go through PR review, automated testing, and staged rollout (audit → warn → enforce) before reaching production.
+- **Graduated enforcement modes:** Use `audit`/`warn` modes for new policies during a 2-week observation period, generate reports on violations, work with tenant teams to remediate, then flip to `enforce` — this eliminates surprise breakage and builds trust with application teams.
+- **Automated policy testing:** Use `kyverno test` or `conftest` in CI pipelines to unit-test policies against known-good and known-bad manifest fixtures; prevent policy regressions from reaching clusters the same way application teams prevent code regressions.
+- **Policy coverage taxonomy:** Organize policies into mandatory-security (PSS enforcement, no `hostPID`, required IRSA labels), recommended-reliability (resource requests/limits, PDB presence, liveness probe), and advisory-cost (image tag pinning, oversized request detection) tiers with different enforcement levels per tier.
+- **Avoid bottleneck:** Empower application teams to run a local policy validation step in their own CI (`kyverno apply` against their manifests) so they discover violations before opening PRs — the platform team reviews policy changes, not individual workload exceptions, keeping the team from becoming a gate.

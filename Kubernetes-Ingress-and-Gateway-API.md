@@ -4061,3 +4061,89 @@ Each implementation watches its own `GatewayClass` (identified by `spec.controll
 ### Q: Describe how you would implement and validate mutual TLS (mTLS) between the Gateway and upstream backends using Gateway API, and what operational gaps exist today.
 
 `BackendTLSPolicy` (GA in v1.3) is the standard mechanism: it attaches to a `Service` via `targetRef` and specifies a `tls.caCertificateRefs` pointing to a `ConfigMap` holding the CA that signed the backend's certificate, plus optionally a `tls.hostname` for SNI. When the Gateway data plane establishes a connection to the backend it will verify the backend's certificate against that CA — this is one-way TLS (Gateway→backend). True mTLS (backend also verifies the Gateway's client cert) requires the Gateway to present a client certificate, which is **not yet standardized** in the core API; implementations handle it through `parametersRef` or proprietary annotations, making it a current portability gap. To validate the policy is active, check `BackendTLSPolicy` status conditions (`Accepted`, `ResolvedRefs`) and use the data plane's access logs or a sidecar `tcpdump` to confirm TLS handshake completion. Common operational pitfalls: the `ConfigMap` must exist in the same namespace as the `Service` (not the `HTTPRoute`'s namespace), CA rotation requires updating the `ConfigMap` and confirming the controller reloads it without a Gateway restart, and wildcard SANs in backend certs may not be validated consistently across implementations. Teams should include a backend TLS handshake failure alert (distinct from HTTP 502 alerts) in their observability stack because mTLS failures surface identically to network-level connection refusals.
+
+
+---
+
+## 🗓️ Added 2026-12-24 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-24 20:28 -->
+
+### Q: How does Gateway API's `HTTPRoute` handle TLS certificate rotation, and what are the operational risks and best practices for zero-downtime certificate updates on a `Gateway` listener?
+
+**Model Answer:**
+
+When a `Gateway` listener references a `Secret` via `certificateRefs`, the controller watches that Secret for changes and re-programs the data plane when it detects an update. The exact behavior depends on the implementation: some controllers (e.g., Envoy Gateway, Contour) perform a hot reload or atomic swap of the certificate without dropping existing connections, while others may briefly interrupt TLS handshakes during the transition.
+
+Key operational risks and best practices:
+
+- **Secret mutation vs. replacement**: Updating the Secret in-place (via `kubectl apply` or cert-manager renewal) is safer than deleting and recreating it, which can cause a gap where the listener has no valid certificate, resulting in immediate handshake failures.
+- **Reconciliation lag**: There is always a window between Secret update and data-plane re-programming. Monitor `Gateway` status conditions (`ResolvedRefs: True`) and controller logs to confirm the new cert is loaded before the old one expires; leave a renewal buffer of at least 30 days.
+- **cert-manager integration**: When using cert-manager, the `Certificate` resource targets a Secret that Gateway listeners reference. cert-manager renews before expiry and updates the Secret atomically. Ensure the cert-manager controller and Gateway controller are both healthy, since a backlog in either can cause a missed renewal.
+- **Multi-listener fan-out**: If the same Secret is referenced by multiple listeners or Gateways, a single Secret update triggers reconciliation across all of them simultaneously, potentially causing a thundering-herd effect on the controller.
+- **Validation**: After rotation, verify with `openssl s_client` or `curl -v` that the new certificate serial is served, and alert on certificate expiry as a secondary safety net independent of automation.
+
+---
+
+### Q: A platform team wants to use Gateway API's `HTTPRoute` to implement blue-green deployments with instant cutover (not weighted traffic splitting). How do you design and execute this safely?
+
+**Model Answer:**
+
+Blue-green cutover with Gateway API is achieved by **swapping `backendRefs`** in the `HTTPRoute` rather than using weights, since weights implement gradual splitting rather than instant cutover.
+
+Design approach:
+
+1. **Two Services, one route**: Maintain two Services — `app-blue` (live) and `app-green` (new version). The `HTTPRoute` initially points `backendRefs` exclusively at `app-blue` with `weight: 1`.
+2. **Cutover**: Patch the `HTTPRoute` to point `backendRefs` at `app-green`. This is a single atomic API write; the controller re-programs the data plane in one reconciliation cycle, typically within seconds.
+3. **Instant rollback**: To roll back, patch `backendRefs` back to `app-blue`. Because the blue deployment is still running and its Service still has endpoints, rollback is as fast as the forward cutover.
+4. **Pre-warm green**: Before cutover, optionally send synthetic or shadow traffic to `app-green` using a `RequestMirror` filter on a low-traffic path to validate behavior without customer impact.
+5. **Health gate**: Gate the cutover on green's readiness — confirm all Pods are `Ready` and Service endpoints are populated before patching the route. Automate this in CI/CD with a `kubectl rollout status` check.
+6. **Session concerns**: Unlike weighted splitting, cutover does not gradually drain sessions. Use connection draining (`preStop` hooks, `terminationGracePeriodSeconds`) on blue Pods post-cutover to handle in-flight long-lived connections (WebSockets, SSE).
+7. **Observability**: Instrument a brief monitoring window (5–15 minutes) post-cutover watching error rate, latency p99, and saturation before decommissioning blue.
+
+---
+
+### Q: What is the purpose of Gateway API's `ParentReference` `group` and `kind` fields, and what non-Gateway use cases do they enable?
+
+**Model Answer:**
+
+The `parentRef.group` and `parentRef.kind` fields make `HTTPRoute` (and other route types) attachment polymorphic — a route can attach to any resource type, not just `Gateway`. By default `group: gateway.networking.k8s.io` and `kind: Gateway` are implied, but implementations can support alternative parents.
+
+Key use cases enabled by this extensibility:
+
+- **Service mesh integration**: Implementations like Istio allow routes to attach to a `kind: Service` parent, enabling mesh-internal east-west routing rules (per-service traffic policies) using the same `HTTPRoute` primitives as north-south ingress. This unifies the API surface for both use cases.
+- **Custom CRD parents**: A platform can define its own CRD (e.g., `AppGateway`) and register it as a valid parent, allowing tenants to attach routes to platform-specific abstractions while reusing standard route syntax.
+- **Multi-mesh federation**: In multi-cluster or federated setups, a custom parent kind can represent a virtual cross-cluster endpoint, with the controller resolving attachment to the appropriate physical gateway in each cluster.
+- **Validation implication**: If `group`/`kind` does not match any implementation-recognized parent type, the route's `Accepted` condition will be `False` with reason `InvalidParentReference`, which is a common misconfiguration when migrating from mesh to ingress configs or vice versa.
+- **Operational discipline**: Platform teams should document and restrict which parent kinds are supported in their cluster via admission webhooks or OPA policies to prevent routes from attaching to unsupported parent types and silently doing nothing.
+
+---
+
+### Q: Describe how you would perform a live traffic audit to identify all `HTTPRoute` resources in a cluster that have no healthy endpoints behind any of their `backendRefs`, and what remediation steps you would take.
+
+**Model Answer:**
+
+This is a multi-layer investigation combining Kubernetes API queries with data-plane interrogation.
+
+**Discovery steps:**
+
+1. **List all HTTPRoutes and their backends**:
+   ```bash
+   kubectl get httproutes -A -o json | jq '.items[] | {ns: .metadata.namespace, name: .metadata.name, backends: [.spec.rules[].backendRefs[]? | {svc: .name, port: .port}]}'
+   ```
+2. **Check route status conditions**: Routes with `ResolvedRefs: False` (reason `BackendNotFound` or `ServiceImportNotFound`) already signal missing Services. Filter with:
+   ```bash
+   kubectl get httproutes -A -o json | jq '.items[] | select(.status.parents[].conditions[] | select(.type=="ResolvedRefs" and .status=="False"))'
+   ```
+3. **Check endpoint slices**: For routes with resolved Services, verify the EndpointSlice has at least one ready endpoint:
+   ```bash
+   kubectl get endpointslices -n <ns> -l kubernetes.io/service-name=<svc> -o json | jq '.items[].endpoints[] | select(.conditions.ready==true)'
+   ```
+4. **Correlate with data-plane**: Query the Gateway's admin API (e.g., Envoy's `/clusters` endpoint via `kubectl port-forward`) to confirm the upstream cluster shows `healthy: 0` hosts, which definitively confirms no traffic can succeed.
+
+**Remediation steps:**
+
+- **Missing Service**: Re-deploy the Service and confirm Pods match the selector.
+- **Zero-ready endpoints**: Check Pod readiness probes, PodDisruptionBudgets, and resource pressure causing Pods to stay unready.
+- **Cross-namespace backends with no `ReferenceGrant`**: The Service exists but `ResolvedRefs` is `False` due to missing grant — create the appropriate `ReferenceGrant`.
+- **Automate ongoing alerting**: Create a Prometheus alert or a periodic CronJob that runs this audit and pages on routes with `ResolvedRefs: False` or routes whose upstream cluster healthy-host count drops to zero, preventing silent black-holing of traffic.

@@ -1813,3 +1813,21 @@ _Committed & pushed: yes_
 - Describe how you would implement and validate mutual TLS (mTLS) between the Gateway and upstream backends using Gateway API, and what operational gaps exist today.
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-24 20:28:56
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8436 chars)
+- A production EKS cluster's pods are intermittently failing with `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` errors or receiving expired credentials from IRSA, even though the IAM role trust policy and service account annotations appear correct. How do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes control plane API audit log–based threat detection at scale — ensuring security events are actionable without overwhelming teams with noise?
+- Behavioral — Your EKS platform team has just completed migrating 60 teams onto a new shared cluster architecture, but three months later a post-incident review reveals that two major outages were caused by noisy-neighbor resource exhaustion originating from a single tenant. How do you lead the retrospective and prevent recurrence?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes admission control policy-as-code at scale — ensuring policy coverage is comprehensive, testable, and doesn't become a delivery bottleneck?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (7949 chars)
+- How does Gateway API's `HTTPRoute` handle TLS certificate rotation, and what are the operational risks and best practices for zero-downtime certificate updates on a `Gateway` listener?
+- A platform team wants to use Gateway API's `HTTPRoute` to implement blue-green deployments with instant cutover (not weighted traffic splitting). How do you design and execute this safely?
+- What is the purpose of Gateway API's `ParentReference` `group` and `kind` fields, and what non-Gateway use cases do they enable?
+- Describe how you would perform a live traffic audit to identify all `HTTPRoute` resources in a cluster that have no healthy endpoints behind any of their `backendRefs`, and what remediation steps you would take.
+
+_Committed & pushed: yes_
