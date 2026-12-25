@@ -4147,3 +4147,69 @@ This is a multi-layer investigation combining Kubernetes API queries with data-p
 - **Zero-ready endpoints**: Check Pod readiness probes, PodDisruptionBudgets, and resource pressure causing Pods to stay unready.
 - **Cross-namespace backends with no `ReferenceGrant`**: The Service exists but `ResolvedRefs` is `False` due to missing grant — create the appropriate `ReferenceGrant`.
 - **Automate ongoing alerting**: Create a Prometheus alert or a periodic CronJob that runs this audit and pages on routes with `ResolvedRefs: False` or routes whose upstream cluster healthy-host count drops to zero, preventing silent black-holing of traffic.
+
+
+---
+
+## 🗓️ Added 2026-12-25 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-25 20:24 -->
+
+### Q: How does Gateway API's `HTTPRoute` interact with `MergedGateway` mode (as implemented by some controllers like Istio), and what consistency and isolation risks does this introduce?
+
+**Model Answer:**
+
+Some Gateway API implementations (notably Istio) support a "merged Gateway" mode where multiple `Gateway` objects sharing the same `gatewayClassName` and deployment selector are collapsed into a single data-plane proxy instance rather than provisioning separate infrastructure per `Gateway`. Key points an interviewer wants to hear:
+
+- **Mechanism:** The controller watches all `Gateway` objects matching a label selector and merges their listeners into one Envoy/proxy config. This is an implementation-specific extension, not part of the Gateway API spec.
+- **Isolation risk:** A misconfigured listener (e.g., duplicate port/hostname, invalid TLS cert) on *any* of the merged `Gateway` objects can destabilize all traffic through the shared proxy, violating the namespace isolation guarantee the multi-Gateway model is supposed to provide.
+- **Configuration conflicts:** If two `Gateway` objects in different namespaces define listeners on the same port with overlapping hostnames, merge behavior is implementation-defined and may silently drop one listener—always check per-object `ListenerStatus`.
+- **Operational trade-off:** Merged mode reduces infrastructure cost (fewer load balancers, pods) but couples the blast radius; non-merged mode gives stronger isolation at higher cost.
+- **Mitigation:** Enforce `GatewayClass` per team/tier with separate controllers, use `Gateway` status `Conditions` and `ListenerStatus` to detect conflicts, and test listener changes in staging before propagating to shared infrastructure.
+
+---
+
+### Q: What is the purpose of Gateway API's `InfrastructureObjectReference` in `Gateway.spec.infrastructure`, and how does it differ from `GatewayClass.spec.parametersRef`?
+
+**Model Answer:**
+
+`Gateway.spec.infrastructure` (introduced in Gateway API v1.1 as a Standard field) allows per-`Gateway` infrastructure customization—such as specifying node selectors, annotations, or labels to be propagated to the provisioned load balancer or service—without requiring a separate `GatewayClass` per configuration variant.
+
+- **`parametersRef` on `GatewayClass`** is cluster-scoped configuration set by the infrastructure provider for *all* `Gateway` objects of that class (e.g., default load balancer type, global annotations). It is typically locked down and not tenant-writable.
+- **`Gateway.spec.infrastructure`** is per-`Gateway` and intended for cluster-operator-level customization (e.g., adding cloud provider annotations for internal vs. external LB, or specific resource labels for cost allocation).
+- **Key difference:** `parametersRef` is a free-form reference to any object (ConfigMap, CRD), while `spec.infrastructure` is a first-class typed field with defined semantics (`labels`, `annotations`), making tooling and validation more reliable.
+- **Trade-off:** Allowing per-`Gateway` infrastructure overrides increases flexibility but widens the attack surface—platform teams should use RBAC to prevent tenants from writing `Gateway.spec.infrastructure` fields that could cause privilege escalation (e.g., forcing internal LB annotations to bypass network controls).
+- Always verify your implementation actually reconciles `spec.infrastructure`; support is not universal, and silently ignoring the field is a common source of "works in docs, not in cluster" bugs.
+
+---
+
+### Q: A team is migrating a large number of `Ingress` resources to Gateway API `HTTPRoute` objects. How would you design and execute this migration safely, and what are the most common failure modes?
+
+**Model Answer:**
+
+A safe `Ingress` → `HTTPRoute` migration should be incremental, verifiable, and reversible:
+
+1. **Audit existing Ingress objects:** Catalog all annotations, as many (e.g., `nginx.ingress.kubernetes.io/rewrite-target`, `auth-url`, `proxy-body-size`) have no direct `HTTPRoute` equivalent and require implementation-specific `ExtensionRef` filters or policy attachments.
+2. **Run both controllers in parallel:** Keep the Ingress controller running. Create equivalent `HTTPRoute` objects pointing to the same backends but attached to a *new* `Gateway`/listener. Validate behavior in shadow mode before cutting over DNS.
+3. **Use `RequestMirror` filter for traffic shadowing:** Mirror a percentage of real traffic to the new Gateway path and compare responses, without user impact.
+4. **DNS-based cutover:** Shift DNS weights gradually (weighted Route53/Cloud DNS records) rather than doing a hard switch, allowing rollback by re-weighting.
+5. **Common failure modes:**
+   - **Annotation parity gaps:** Features like custom auth, CORS, body-size limits require policy CRDs or `ExtensionRef`—silently ignored if not implemented.
+   - **Path semantics difference:** NGINX Ingress uses regex paths by default; `HTTPRoute` requires explicit `RegularExpression` match type, which is experimental channel and may not be supported.
+   - **TLS certificate references:** Ingress uses `spec.tls[].secretName` in the same namespace; `HTTPRoute` delegates TLS to the `Gateway` listener, so certs must be moved or `ReferenceGrant` configured.
+   - **Priority/ordering:** Multiple `Ingress` objects with overlapping paths may have been resolved by controller-specific precedence rules that differ from Gateway API's well-defined specificity model.
+6. **Rollback plan:** Keep original `Ingress` objects with `kubernetes.io/ingress.class` annotation changed to a non-existent class (disabling routing) so they can be instantly re-enabled.
+
+---
+
+### Q: How does Gateway API handle the concept of "default backend" (a catch-all when no route matches), and how does this compare to Kubernetes Ingress `defaultBackend`?
+
+**Model Answer:**
+
+Kubernetes `Ingress` has a first-class `spec.defaultBackend` field that the controller routes all unmatched requests to. Gateway API deliberately omits a `defaultBackend` concept at the `Gateway` level, and this has meaningful operational implications:
+
+- **Gateway API's approach:** The closest equivalent is an `HTTPRoute` with a path match of `PathPrefix: /` (the least specific possible prefix), which by the specificity rules will match anything not claimed by a more specific route. This is intentional—it keeps routing logic in the `HTTPRoute` layer where RBAC can control it, rather than embedding it in the `Gateway`.
+- **Behavioral difference:** In Ingress, the default backend is a property of the infrastructure; in Gateway API, it's a routing rule owned by a tenant namespace, meaning the platform team must explicitly create and secure it.
+- **No-match behavior:** If no `HTTPRoute` claims a request to a listener, the Gateway API spec requires the implementation to return a `404` or `503` (implementation-defined); there is no automatic fallback.
+- **Multi-tenant risk:** In a shared `Gateway`, if no catch-all `HTTPRoute` exists, unmatched paths return raw implementation error pages, potentially leaking implementation details. Platform teams should deploy a catch-all `HTTPRoute` in the `Gateway`'s namespace returning a custom 404 response using a `ResponseHeaderModifier` and a fixed-response filter (where supported).
+- **Fixed response filters:** Some implementations (e.g., Envoy Gateway) support a `URLRewrite` or vendor `ExtensionRef` to return a static response body; this is not yet standard in the Gateway API spec, so portability varies.

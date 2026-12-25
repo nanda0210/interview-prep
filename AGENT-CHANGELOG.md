@@ -1831,3 +1831,21 @@ _Committed & pushed: yes_
 - Describe how you would perform a live traffic audit to identify all `HTTPRoute` resources in a cluster that have no healthy endpoints behind any of their `backendRefs`, and what remediation steps you would take.
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-25 20:24:59
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8171 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes pod topology spread constraints at scale — ensuring high availability across zones without over-provisioning?
+- A production EKS cluster's pods are intermittently failing with `transport: Error while dialing: dial tcp <node-IP>:10250: connect: connection refused` errors appearing in control-plane logs and causing readiness probe failures — how do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes image supply-chain security — ensuring all container images are signed, scanned, and from approved registries?
+- Behavioral — Your organization adopts EKS at scale and the security team demands that every workload use IAM Roles for Service Accounts (IRSA), but six months later an audit reveals that dozens of pods are still using node IAM role credentials — how do you identify, remediate, and prevent this going forward?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (7615 chars)
+- How does Gateway API's `HTTPRoute` interact with `MergedGateway` mode (as implemented by some controllers like Istio), and what consistency and isolation risks does this introduce?
+- What is the purpose of Gateway API's `InfrastructureObjectReference` in `Gateway.spec.infrastructure`, and how does it differ from `GatewayClass.spec.parametersRef`?
+- A team is migrating a large number of `Ingress` resources to Gateway API `HTTPRoute` objects. How would you design and execute this migration safely, and what are the most common failure modes?
+- How does Gateway API handle the concept of "default backend" (a catch-all when no route matches), and how does this compare to Kubernetes Ingress `defaultBackend`?
+
+_Committed & pushed: yes_

@@ -8939,3 +8939,65 @@ This is a classic toil-vs.-engineering investment problem that, left unaddressed
 - **Automated policy testing:** Use `kyverno test` or `conftest` in CI pipelines to unit-test policies against known-good and known-bad manifest fixtures; prevent policy regressions from reaching clusters the same way application teams prevent code regressions.
 - **Policy coverage taxonomy:** Organize policies into mandatory-security (PSS enforcement, no `hostPID`, required IRSA labels), recommended-reliability (resource requests/limits, PDB presence, liveness probe), and advisory-cost (image tag pinning, oversized request detection) tiers with different enforcement levels per tier.
 - **Avoid bottleneck:** Empower application teams to run a local policy validation step in their own CI (`kyverno apply` against their manifests) so they discover violations before opening PRs — the platform team reviews policy changes, not individual workload exceptions, keeping the team from becoming a gate.
+
+
+---
+
+## 🗓️ Added 2026-12-25 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-25 20:24 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes pod topology spread constraints at scale — ensuring high availability across zones without over-provisioning?
+
+**Model Answer:**
+
+Topology spread constraints (`topologySpreadConstraints`) are the primary mechanism for distributing pods across failure domains, but at scale they interact subtly with the scheduler, autoscaler, and node provisioner in ways that require deliberate design:
+
+- **Default enforcement via admission webhooks or Kyverno/OPA:** Inject `topologySpreadConstraints` as a mutating default for all Deployments and StatefulSets that don't already declare them, targeting `topology.kubernetes.io/zone` with `maxSkew: 1` and `whenUnsatisfiable: ScheduleAnyway` as a safe baseline; escalate to `DoNotSchedule` only for HA-critical tiers.
+- **Karpenter integration:** Karpenter respects topology spread constraints natively — ensure `NodePools` cover all three (or N) AZs with equivalent instance family availability; mismatched capacity in a zone causes the scheduler to relax `DoNotSchedule` constraints silently, so monitor `pod_scheduling_duration_seconds` and unschedulable events.
+- **Avoid over-provisioning traps:** A `maxSkew: 1` with `DoNotSchedule` and 3 AZs forces replica counts to be multiples of 3 or causes pending pods — document this in platform guidance and use `minReplicas` policy in admission to enforce even distribution.
+- **Multi-dimension spreading:** For large services, combine zone spread with node spread (`kubernetes.io/hostname`) to protect against single noisy-neighbor nodes; use `matchLabelKeys: [pod-template-hash]` (GA in 1.29) to scope spreading to the current rollout only, preventing cross-revision skew.
+- **Observability:** Export `kube_pod_info` with zone labels via kube-state-metrics; build a Grafana dashboard showing pod-per-zone distribution per Deployment so teams can self-diagnose imbalance after node failures or rollouts.
+- **Rebalancing:** Kubernetes does not rebalance after a zone recovers — implement a periodic `Descheduler` job with the `RemovePodsViolatingTopologySpreadConstraint` strategy to restore balance after node churn without disrupting PDBs.
+
+---
+
+### Q: A production EKS cluster's pods are intermittently failing with `transport: Error while dialing: dial tcp <node-IP>:10250: connect: connection refused` errors appearing in control-plane logs and causing readiness probe failures — how do you systematically diagnose and resolve this?
+
+**Model Answer:**
+
+Port 10250 is the kubelet API port; connection refusals from the control plane indicate the kubelet process is unreachable or crashing on specific nodes:
+
+1. **Isolate affected nodes:** Correlate the failing node IPs with `kubectl get nodes` status — nodes where kubelet is crashing may show `NotReady` transiently or cycle between `Ready` and `NotReady`; check `kubectl describe node <node>` for `KubeletNotReady` conditions and event timestamps.
+2. **Kubelet process health:** SSH or use SSM Session Manager to the node; run `systemctl status kubelet` and `journalctl -u kubelet -n 200 --no-pager` — common causes include kubelet OOM-killed by the OS (check `dmesg | grep -i oom`), certificate rotation failures (look for `x509` or `certificate has expired` in kubelet logs), or cgroup driver mismatch after an AMI update.
+3. **Security group audit:** Verify the node security group allows inbound TCP 10250 from the EKS control plane security group — this is a managed rule but can be accidentally removed; check `aws ec2 describe-security-groups` for the node SG's inbound rules.
+4. **Kubelet certificate rotation:** EKS rotates kubelet server certificates automatically, but if the node has been running longer than the certificate validity period with a network partition, rotation may have failed; check `/var/lib/kubelet/pki/` for certificate expiry with `openssl x509 -in kubelet-server-current.pem -noout -dates`.
+5. **Resource exhaustion:** A node under extreme CPU or memory pressure may have the kubelet itself evicted or throttled — check `node_cpu_utilization` and `node_memory_utilization` in CloudWatch Container Insights around the incident window; tune kubelet `--kube-reserved` and `--system-reserved` to protect the kubelet process from workload pressure.
+6. **Remediation:** For crashing kubelets, cordon and drain the node, terminate it to allow ASG/Karpenter to replace it, and open a post-mortem on root cause; add a CloudWatch alarm on `node_status_condition{condition="Ready",status="false"}` to detect this class of failure proactively.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes image supply-chain security — ensuring all container images are signed, scanned, and from approved registries?
+
+**Model Answer:**
+
+Image supply-chain security spans build-time, registry, and runtime enforcement and must be automated to be effective at scale:
+
+- **Registry allowlisting via admission control:** Use Kyverno `ClusterPolicy` or OPA Gatekeeper constraints to reject any Pod whose `image` field does not match approved registry prefixes (e.g., `<account>.dkr.ecr.<region>.amazonaws.com/`); this prevents teams from accidentally pulling public images in production.
+- **Image signing with Sigstore/Cosign:** Integrate `cosign sign` into CI pipelines (GitHub Actions, CodePipeline) using AWS KMS-backed keys — the signature is stored as an OCI artifact in the same ECR repository; enforce signature verification at admission using the Kyverno `verifyImages` rule, which calls Cosign's verification logic with the KMS public key reference.
+- **ECR image scanning:** Enable ECR Enhanced Scanning (powered by Inspector v2) on all repositories — it provides continuous CVE scanning including OS and language package dependencies; configure EventBridge rules to route `FINDING_SEVERITY_CRITICAL` events to SNS/PagerDuty and optionally to a Lambda that patches a Kubernetes annotation or fires a Kyverno background scan to identify running containers with the affected digest.
+- **Digest pinning policy:** Enforce image digest (SHA256) references rather than mutable tags via a Kyverno mutating policy that rewrites `image: myapp:latest` to its current digest at admission time — this guarantees immutability and makes the running image auditable.
+- **SBOM generation and storage:** Generate SBOMs (Syft, AWS Inspector SBOM export) for every image at build time and attach them as OCI attestations to the ECR image; store SBOMs in S3 for compliance audit trails and license scanning.
+- **Runtime enforcement:** Deploy Falco with ECR-aware rules to detect if a running container's image digest differs from what was admitted (e.g., after a socket-level image swap attempt); alert and optionally auto-kill the offending pod.
+- **Developer experience:** Provide a "golden base image" catalog in an internal ECR namespace with pre-scanned, pre-signed images, reducing friction for teams to comply while keeping the platform secure by default.
+
+---
+
+### Q: Behavioral — Your organization adopts EKS at scale and the security team demands that every workload use IAM Roles for Service Accounts (IRSA), but six months later an audit reveals that dozens of pods are still using node IAM role credentials — how do you identify, remediate, and prevent this going forward?
+
+**Model Answer:**
+
+This is a governance gap that requires detective, corrective, and preventive layers working together:
+
+- **Detection first:** I'd use a combination of CloudTrail and AWS Config to find the gap — CloudTrail events where `userIdentity.type == "AssumedRole"` and the assumed role ARN matches a node instance profile (not a pod-specific IRSA role) reveal pods using node credentials; additionally, deploy a `kube-state-metrics`-based check or a Falco rule that alerts when a pod makes an IMDS call to `169.254.169.254` without a projected service account token being mounted.
+- **Cluster-side detection:** Query all running pods for those missing a projected token volume (`kubectl get pods -A
