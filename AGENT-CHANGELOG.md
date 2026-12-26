@@ -1849,3 +1849,21 @@ _Committed & pushed: yes_
 - How does Gateway API handle the concept of "default backend" (a catch-all when no route matches), and how does this compare to Kubernetes Ingress `defaultBackend`?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-26 19:17:06
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8402 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes pod-level network encryption using mutual TLS at scale — ensuring service mesh adoption, certificate lifecycle, and observability without introducing prohibitive latency or operational toil?
+- A production EKS cluster's CoreDNS pods are healthy, but a subset of application pods intermittently receive `SERVFAIL` or empty responses when resolving internal Kubernetes service names — how do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes multi-tenancy isolation — ensuring strong boundaries between teams sharing a cluster without compromising developer velocity or platform manageability?
+- Behavioral — Your EKS platform team is mid-way through a large-scale migration from self-managed Kubernetes to EKS when a critical compliance audit reveals that the existing clusters have no envelope encryption for Kubernetes Secrets at rest — how did you handle the discovery, remediation, and process gap?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (6310 chars)
+- How does Gateway API's `HTTPRoute` `filters` field interact with `backendRefs`-level filters versus route-level filters, and what are the precedence and ordering semantics a platform team must understand?
+- A cluster operator notices that `Gateway` objects are being provisioned with public IP addresses even for internal-only services. How would you architect a governance model to prevent this, and what Gateway API primitives support it?
+- What is the Gateway API `PolicyAttachment` pattern, how does it differ from annotations and from embedding policy fields directly in route objects, and what are its conformance guarantees?
+- Describe how you would perform a safe, observable migration of a production service from a Kubernetes `Ingress` resource to a Gateway API `HTTPRoute` with zero downtime, including rollback strategy.
+
+_Committed & pushed: yes_

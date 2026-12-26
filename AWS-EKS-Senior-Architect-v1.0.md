@@ -9001,3 +9001,63 @@ This is a governance gap that requires detective, corrective, and preventive lay
 
 - **Detection first:** I'd use a combination of CloudTrail and AWS Config to find the gap — CloudTrail events where `userIdentity.type == "AssumedRole"` and the assumed role ARN matches a node instance profile (not a pod-specific IRSA role) reveal pods using node credentials; additionally, deploy a `kube-state-metrics`-based check or a Falco rule that alerts when a pod makes an IMDS call to `169.254.169.254` without a projected service account token being mounted.
 - **Cluster-side detection:** Query all running pods for those missing a projected token volume (`kubectl get pods -A
+
+
+---
+
+## 🗓️ Added 2026-12-26 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-26 19:16 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes pod-level network encryption using mutual TLS at scale — ensuring service mesh adoption, certificate lifecycle, and observability without introducing prohibitive latency or operational toil?
+
+**Key points an interviewer wants to hear:**
+
+- **Service mesh selection:** Choose Istio, Linkerd, or AWS App Mesh based on operational maturity; Linkerd is preferred for simplicity and low latency overhead (~1 ms p99 addition), while Istio offers richer policy surface (AuthorizationPolicy, PeerAuthentication).
+- **Control plane architecture:** Run Istiod or Linkerd control plane as a managed add-on via Helm + GitOps; use dedicated node groups (taints/tolerations) to isolate mesh control plane from tenant workloads and prevent noisy-neighbour disruption.
+- **Certificate lifecycle:** Integrate with AWS Private CA (via cert-manager `aws-privateca-issuer`) for intermediate CA issuance; configure short-lived SVID/SPIFFE certificates (≤24 h) with automatic rotation, eliminating manual cert management entirely.
+- **Graduated enforcement:** Start with `PERMISSIVE` PeerAuthentication mesh-wide; use Kyverno or OPA Gatekeeper policy to block any `PeerAuthentication` object that sets `DISABLE` mode; graduate namespaces to `STRICT` after validation.
+- **Sidecar resource governance:** Enforce `proxy.resources` requests/limits via MutatingWebhookConfiguration or mesh config defaults; account for sidecar CPU/memory in namespace ResourceQuota calculations to avoid scheduling failures.
+- **Observability:** Export Envoy/Linkerd Prometheus metrics to Amazon Managed Prometheus; create SLO dashboards tracking mTLS handshake errors, certificate expiry lead time, and sidecar injection coverage percentage per namespace.
+- **Latency and bypass prevention:** Use NetworkPolicy to block direct pod-to-pod traffic on application ports, forcing all traffic through the sidecar; alert on any pod lacking the injection annotation in STRICT-mode namespaces.
+
+---
+
+### Q: A production EKS cluster's CoreDNS pods are healthy, but a subset of application pods intermittently receive `SERVFAIL` or empty responses when resolving internal Kubernetes service names — how do you systematically diagnose and resolve this?
+
+**Key points an interviewer wants to hear:**
+
+- **Isolate the blast radius first:** Determine whether failures correlate with specific nodes, namespaces, pod CIDR blocks, or time-of-day patterns; check if affected pods are on Fargate (different DNS path) vs. managed node groups.
+- **ndots and search domain amplification:** EKS pods default to `ndots:5`, causing up to 10 DNS queries per lookup; under high QPS this saturates CoreDNS; verify with `kubectl exec -- cat /etc/resolv.conf` and check CoreDNS metrics for `coredns_dns_requests_total` spikes.
+- **CoreDNS upstream chain:** Inspect the CoreDNS ConfigMap for the `forward` plugin target; if forwarding to VPC resolver (169.254.169.253), check that the VPC's DNS resolution and DNS hostnames attributes are both enabled, and that the node's security group allows UDP/TCP 53 to the VPC resolver.
+- **conntrack table exhaustion:** High-throughput clusters suffer UDP conntrack slot exhaustion on nodes; check `nf_conntrack_count` vs. `nf_conntrack_max` via node-exporter; mitigation is enabling `autopath` in CoreDNS or switching pods to `ndots:2` + FQDN suffixes in app config.
+- **CoreDNS scaling:** Verify CoreDNS HPA or cluster-proportional-autoscaler is configured; a cluster with 500+ nodes may need 8–12 CoreDNS replicas; also set pod anti-affinity so replicas spread across AZs and nodes.
+- **NodeLocal DNSCache:** Deploy NodeLocal DNSCache DaemonSet to serve cluster.local queries from a local cache on each node, bypassing conntrack entirely for in-cluster DNS and reducing CoreDNS load by 60–80%.
+- **Persistent resolution:** After deploying fixes, instrument with a DaemonSet running `dig` probes every 5 seconds and push latency/error-rate metrics to CloudWatch to confirm resolution before closing the incident.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes multi-tenancy isolation — ensuring strong boundaries between teams sharing a cluster without compromising developer velocity or platform manageability?
+
+**Key points an interviewer wants to hear:**
+
+- **Namespace-as-a-team boundary:** Provision one or more namespaces per team via a self-service GitOps pipeline (Crossplane or a custom Namespace controller); each namespace gets ResourceQuota, LimitRange, NetworkPolicy defaults, and a team-scoped RBAC RoleBinding automatically applied through a `NamespaceTemplate` CRD.
+- **Hierarchical namespace controller (HNC):** Use Kubernetes HNC (or Capsule/Loft) to propagate policy objects — NetworkPolicy, RoleBindings, LimitRanges — from a parent namespace to child namespaces, reducing per-namespace boilerplate and ensuring policy inheritance at scale.
+- **Compute isolation:** Use Karpenter NodePools with team-specific taints (`team=payments:NoSchedule`) and require matching tolerations; this guarantees noisy-neighbour CPU/memory isolation for sensitive teams while allowing shared pools for cost-sensitive batch workloads.
+- **Network isolation:** Default-deny NetworkPolicy in every namespace; teams explicitly declare required cross-namespace flows via GitOps-managed policy objects reviewed through a standard PR process; use Cilium NetworkPolicy with DNS-based egress rules for external dependencies.
+- **IAM isolation via IRSA:** Each team's service accounts map to distinct IAM roles with least-privilege policies; use IAM permission boundaries on team roles to prevent privilege escalation even if a team's IAM policy is misconfigured.
+- **Blast radius containment for control plane:** Apply API Priority and Fairness (APF) FlowSchemas per team to prevent a single team's runaway controller or CI pipeline from saturating the kube-apiserver request queue.
+- **Chargeback and visibility:** Use OpenCost or Kubecost with namespace-level aggregation; expose per-team cost dashboards and enforce soft/hard budget alerts through Slack notifications and quota tightening workflows.
+
+---
+
+### Q: Behavioral — Your EKS platform team is mid-way through a large-scale migration from self-managed Kubernetes to EKS when a critical compliance audit reveals that the existing clusters have no envelope encryption for Kubernetes Secrets at rest — how did you handle the discovery, remediation, and process gap?
+
+**Key points an interviewer wants to hear:**
+
+- **Immediate impact assessment:** Quantify the exposure scope — how many clusters, which namespaces contain sensitive Secrets (credentials, TLS certs, API tokens), and whether any are already integrated with external secret stores that reduce direct risk.
+- **Short-term compensating control:** While enabling encryption, enforce an immediate policy: all new Secrets must be created via External Secrets Operator pulling from AWS Secrets Manager, so no new sensitive values land in etcd unencrypted; communicate this to all teams within 24 hours.
+- **Enabling KMS envelope encryption on EKS:** EKS supports enabling Secrets envelope encryption at cluster creation via `--encryption-config` or post-creation via `aws eks associate-encryption-config`; run the association API for each cluster and verify via `aws eks describe-cluster` that the encryptionConfig field reflects the KMS key ARN.
+- **Secret rotation sweep:** After encryption is enabled, existing Secrets are not automatically re-encrypted until updated; write a one-time job to `kubectl get secret -A -o name | xargs kubectl annotate --overwrite` triggering a write-back so etcd stores the ciphertext version.
+- **Root cause and process fix:** Traced the gap to the cluster bootstrap Terraform module lacking an `encryption_config` block and no compliance gate in the IaC pipeline; added an OPA/Conftest policy to the Terraform CI pipeline that fails any `aws_eks_cluster` resource missing `encryption_config`, and added this check to the architecture review checklist.
+- **Audit and stakeholder communication:** Produced a written incident timeline for the compliance team, documented the compensating controls applied during the remediation window, and scheduled
