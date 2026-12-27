@@ -1867,3 +1867,21 @@ _Committed & pushed: yes_
 - Describe how you would perform a safe, observable migration of a production service from a Kubernetes `Ingress` resource to a Gateway API `HTTPRoute` with zero downtime, including rollback strategy.
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-27 19:25:58
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8213 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes external secrets management at scale — ensuring sensitive configuration is sourced from AWS Secrets Manager or Parameter Store, rotated automatically, and auditable across hundreds of namespaces?
+- A production EKS cluster's pods are intermittently failing with `context deadline exceeded` errors when calling other in-cluster services via Kubernetes Service DNS names, but direct pod-IP calls succeed consistently. How do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes multi-region active-active cluster federation — ensuring consistent policy, traffic failover, and data-plane continuity across AWS regions?
+- Behavioral — Your EKS platform team has invested heavily in Karpenter for node autoscaling, but after six months in production, finance reports that EC2 costs have increased 35% compared to the previous Cluster Autoscaler setup, despite node utilization dashboards showing high efficiency. How do you investigate and resolve this?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (6814 chars)
+- How does Gateway API's `HTTPRoute` `timeouts.backendRequest` differ from infrastructure-level (e.g., load balancer) idle timeouts, and what happens when they are misaligned?
+- What is the Gateway API `SupportedFeatures` conformance model, how is it tested, and what should a platform team do when a required feature is listed as unsupported?
+- A platform team wants to enforce mutual TLS (mTLS) between the Gateway and backend services. How would you configure this in Gateway API, and what are the trust chain and operational pitfalls?
+- Describe how you would implement and test a safe, gradual traffic migration from an `Ingress`-based setup to Gateway API `HTTPRoute` with no downtime, including rollback capability.
+
+_Committed & pushed: yes_

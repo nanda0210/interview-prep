@@ -4242,3 +4242,63 @@ The root cause is typically that `GatewayClass` selection is not restricted — 
 ### Q: Describe how you would perform a safe, observable migration of a production service from a Kubernetes `Ingress` resource to a Gateway API `HTTPRoute` with zero downtime, including rollback strategy.
 
 **Pre-migration:** Confirm the Gateway API implementation is installed and a `Gateway` with the appropriate listener (hostname, TLS certificate) is `Programmed: True`. Document all Ingress annotations in use and map them to equivalent `HTTPRoute` filters or `PolicyAttachment` CRDs — anything unmapped needs an alternative or an accepted gap. **Parallel run phase:** Create the `HTTPRoute` pointing to the same backend `Service`, but attach it to a *separate* `Gateway` or listener that serves a canary hostname (e.g., `new.example.com`). Run synthetic and real-user traffic against the canary for at least one full traffic cycle, comparing latency, error rate, and header behaviour between old and new paths. **Cutover:** Use DNS weighted routing (e.g., Route 53 weighted records) to shift a small percentage of traffic — say 5% — to the new `Gateway` IP, monitor golden signals for 30 minutes, then increment. Keep the original `Ingress` active throughout; it will continue serving the remaining traffic and acts as the rollback target — rollback is simply shifting DNS weight back to 100% on the old record. **Post-cutover:** Once DNS TTLs have expired and old-path traffic is zero (verify via access logs, not just metrics), delete the `Ingress` and annotate the `HTTPRoute` with the migration date. Ensure the `ReferenceGrant` (if the `HTTPRoute` is in a tenant namespace and the `Gateway` is in an infra namespace) is in place before cutover, as its absence produces a silent 404.
+
+
+---
+
+## 🗓️ Added 2026-12-27 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-27 19:25 -->
+
+### Q: How does Gateway API's `HTTPRoute` `timeouts.backendRequest` differ from infrastructure-level (e.g., load balancer) idle timeouts, and what happens when they are misaligned?
+
+`timeouts.backendRequest` is an application-layer timeout set within the Gateway data plane, controlling how long the proxy waits for a single attempt to a backend before returning an error response. Infrastructure-level idle timeouts (e.g., a cloud load balancer's 60-second TCP idle timeout or a NAT gateway's connection tracking timeout) operate independently at a lower layer and are not visible to the Gateway controller.
+
+**Misalignment risks:**
+- If the LB idle timeout (e.g., 60 s) is shorter than `backendRequest` (e.g., 90 s), the LB silently closes the TCP connection while the proxy is still waiting, producing a `502` or `504` that is hard to attribute.
+- If the LB idle timeout is longer but `backendRequest` is very short, the proxy times out and resets the connection, leaving the backend processing a request that the client will never receive — wasted compute and potential data corruption for non-idempotent operations.
+- Keepalive settings on backend pods must also be longer than both; a pod-side keepalive shorter than the LB idle timeout causes mid-flight RSTs.
+
+**Best practice:** Set the LB idle timeout > Gateway `backendRequest` timeout > backend keepalive timeout, creating a strict outer-to-inner ordering. Document all three values together in runbooks, since they span three different ownership boundaries (infrastructure provider, platform team, app team).
+
+---
+
+### Q: What is the Gateway API `SupportedFeatures` conformance model, how is it tested, and what should a platform team do when a required feature is listed as unsupported?
+
+Gateway API defines a layered conformance model with **Core** (must implement), **Extended** (should implement, portable), and **Implementation-specific** features. Each `GatewayClass` controller publishes a `SupportedFeatures` list in its status (and in conformance reports) indicating which Extended features — such as `HTTPRouteMethodMatching`, `HTTPRouteQueryParamMatching`, or `HTTPRouteResponseHeaderModification` — it supports.
+
+The official conformance test suite (`go test ./conformance/...`) exercises each feature category and produces a structured report. Implementations submit these reports to the upstream repository for publication.
+
+**When a required feature is unsupported:**
+- First verify by reading the implementation's published conformance report and the `GatewayClass` status, not just documentation.
+- Assess whether the feature can be approximated via an `ExtensionRef` filter or implementation-specific annotation — but document that this breaks portability.
+- If the feature is critical (e.g., `HTTPRouteRequestTimeout`), evaluate switching implementations or filing an upstream issue with a clear use-case.
+- As a mitigation, enforce CI-time checks with `kubectl get gatewayclass -o jsonpath='{.status.supportedFeatures}'` and fail pipelines that attempt to use unsupported features, preventing silent no-ops in production.
+
+---
+
+### Q: A platform team wants to enforce mutual TLS (mTLS) between the Gateway and backend services. How would you configure this in Gateway API, and what are the trust chain and operational pitfalls?
+
+**Mechanism:** Use `BackendTLSPolicy` (GA in v1.3) targeting the backend `Service`. Set `tls.validation.caCertificateRefs` to a `ConfigMap` containing the CA that signed backend certificates, and optionally set `tls.validation.hostname` to override SNI. The Gateway data plane then presents a client certificate (configured implementation-specifically, e.g., via `ParametersRef` on the `GatewayClass` or a mesh sidecar) during the upstream TLS handshake.
+
+**Trust chain considerations:**
+- The CA in `caCertificateRefs` must match the CA that issued backend pod certificates; if cert-manager is rotating these, ensure the `ConfigMap` is updated before old certificates expire.
+- The Gateway's own client certificate must be trusted by backend pods — typically achieved via a service mesh PKI (Istio, SPIRE) or manually mounted secrets.
+- SAN/hostname mismatch is the most common handshake failure; use `tls.validation.hostname` explicitly rather than relying on `ClusterIP` DNS names that may not be in the SANs.
+
+**Operational pitfalls:**
+- mTLS doubles the certificate rotation surface area; automate with cert-manager and set `renewBefore` conservatively.
+- Health checks from cloud load balancers bypass the Gateway and hit backends directly — if backends enforce mTLS, health checks will fail without a separate plaintext or health-check-specific port.
+- Tracing certificate expiry requires monitoring both Gateway-presented and backend-presented certs; `x509-certificate-exporter` or similar tooling should scrape both.
+
+---
+
+### Q: Describe how you would implement and test a safe, gradual traffic migration from an `Ingress`-based setup to Gateway API `HTTPRoute` with no downtime, including rollback capability.
+
+**Migration strategy (parallel-stack approach):**
+
+1. **Provision the new Gateway** alongside the existing Ingress controller; both receive traffic independently. Use a separate DNS name or weighted DNS record (e.g., Route 53 weighted routing) so you can shift traffic at the DNS layer without touching application code.
+2. **Create shadow `HTTPRoute` resources** mirroring every `Ingress` rule. Use `RequestMirror` filters initially to send a copy of live traffic to the new stack without affecting responses, validating backend compatibility and observability.
+3. **Shift traffic incrementally** — move 1 %, 5 %, 20 %, 50 %, 100 % — using DNS weights or by updating the `Ingress` resource's `nginx.ingress.kubernetes.io/canary-*` annotations to drain toward the Gateway. Monitor error rates, latency p99, and upstream timeout rates at each step with a bake period (minimum 30 minutes at each increment for stateful workloads).
+4. **Rollback mechanism:** Keep the original `Ingress` resources intact (do not delete) and the old Ingress controller running until 100 % cutover is confirmed stable for ≥ 24 hours. Rolling back is a DNS weight change, achievable in under 60 seconds. Store `Ingress` manifests in Git with a clear deprecation label so they are not accidentally re-applied by CI.
+5. **Validation gates:** Automated conformance checks confirm that every hostname and path combination returns the same HTTP status codes from both stacks. Use synthetic monitoring (Blackbox Exporter or external probes) to catch regressions before shifting the next traffic increment. Only delete `Ingress` resources and decommission the old controller after a full post-migration retrospective.

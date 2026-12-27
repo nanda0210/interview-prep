@@ -9061,3 +9061,60 @@ This is a governance gap that requires detective, corrective, and preventive lay
 - **Secret rotation sweep:** After encryption is enabled, existing Secrets are not automatically re-encrypted until updated; write a one-time job to `kubectl get secret -A -o name | xargs kubectl annotate --overwrite` triggering a write-back so etcd stores the ciphertext version.
 - **Root cause and process fix:** Traced the gap to the cluster bootstrap Terraform module lacking an `encryption_config` block and no compliance gate in the IaC pipeline; added an OPA/Conftest policy to the Terraform CI pipeline that fails any `aws_eks_cluster` resource missing `encryption_config`, and added this check to the architecture review checklist.
 - **Audit and stakeholder communication:** Produced a written incident timeline for the compliance team, documented the compensating controls applied during the remediation window, and scheduled
+
+
+---
+
+## 🗓️ Added 2026-12-27 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-27 19:25 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes external secrets management at scale — ensuring sensitive configuration is sourced from AWS Secrets Manager or Parameter Store, rotated automatically, and auditable across hundreds of namespaces?
+
+**Key points an interviewer wants to hear:**
+
+- **External Secrets Operator (ESO)** is the standard approach: deploy it cluster-wide, configure one `ClusterSecretStore` per AWS account/role boundary, and allow teams to create namespace-scoped `ExternalSecret` objects that reference Secrets Manager ARNs or SSM Parameter paths.
+- **IRSA per secret store**: the ESO service account assumes an IAM role with least-privilege `secretsmanager:GetSecretValue` / `ssm:GetParameter` policies; use resource-level conditions (`secretsmanager:ResourceTag`) to prevent cross-team secret access.
+- **Automatic rotation**: set `refreshInterval` on `ExternalSecret` to match the Secrets Manager rotation schedule (e.g., `1h`); ESO re-syncs the Kubernetes Secret, and pods pick up new values via projected volume re-mounts or a Reloader sidecar/controller (e.g., `stakater/Reloader`) that triggers rolling restarts on Secret changes.
+- **Audit trail**: all Secrets Manager `GetSecretValue` calls appear in CloudTrail tagged with the IRSA role, giving per-workload auditability; EKS API audit logs capture who created/modified `ExternalSecret` objects.
+- **Policy guardrails**: a Kyverno or OPA/Gatekeeper policy blocks `kind: Secret` with plaintext `data` fields in production namespaces, forcing teams to use `ExternalSecret`; a separate policy enforces that `ClusterSecretStore` references match approved IAM role ARN patterns.
+- **Drift detection**: ESO's `status.conditions` expose sync failures; a Prometheus alert fires when `ExternalSecretSyncError` is non-zero, and a periodic Kyverno audit policy flags any native Secrets not owned by an `ExternalSecret` object.
+- **Multi-cluster**: use a single Secrets Manager secret per logical credential; each cluster's ESO role is tagged by cluster name, keeping secrets centralized while access is segmented.
+
+---
+
+### Q: A production EKS cluster's pods are intermittently failing with `context deadline exceeded` errors when calling other in-cluster services via Kubernetes Service DNS names, but direct pod-IP calls succeed consistently. How do you systematically diagnose and resolve this?
+
+**Key points an interviewer wants to hear:**
+
+- **Symptom scoping**: DNS-routed calls fail; direct pod-IP calls succeed. This isolates the problem to either DNS resolution, `kube-proxy` iptables/IPVS rules, or the Service's endpoint list — not the application or network path itself.
+- **DNS first**: `kubectl exec` into a failing pod and run `dig <service>.<namespace>.svc.cluster.local` repeatedly; look for intermittent timeouts vs. consistent `SERVFAIL`. Check CoreDNS pod logs for upstream errors and inspect `coredns` ConfigMap for misconfigured `forward` stanzas.
+- **conntrack table exhaustion**: on high-traffic nodes, the Linux conntrack table fills up, dropping new UDP/53 packets silently. Check `nf_conntrack_count` vs. `nf_conntrack_max` on affected nodes via `kubectl debug node`; increase `nf_conntrack_max` via a DaemonSet or node bootstrap script and tune CoreDNS `cache` plugin TTLs to reduce DNS query rate.
+- **kube-proxy endpoint churn**: if the target Service has many rapidly recycling endpoints, kube-proxy may serve stale iptables rules during the propagation window. Verify with `kubectl get endpoints <svc>` churn rate; consider enabling EndpointSlices and setting `minReadySeconds` on the downstream Deployment.
+- **NodeLocal DNSCache**: deploy the `node-local-dns` DaemonSet to run a per-node DNS cache that bypasses conntrack for UDP/53 by using a link-local IP; this is the canonical fix for conntrack-induced DNS timeouts at scale on EKS.
+- **Service topology**: confirm the Service `clusterIP` is reachable from the failing node using `curl` from a `hostNetwork: true` pod; if not, check that the VPC CNI has correct route table entries and that security groups allow intra-node traffic on the Service's target port.
+- **Validation**: after deploying NodeLocal DNSCache, graph `coredns_dns_request_duration_seconds` p99 and application error rates; conntrack metrics should stabilize and timeout errors should cease.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes multi-region active-active cluster federation — ensuring consistent policy, traffic failover, and data-plane continuity across AWS regions?
+
+**Key points an interviewer wants to hear:**
+
+- **Control-plane independence**: each region runs a fully independent EKS cluster; there is no shared Kubernetes control plane. GitOps (Flux or ArgoCD with an `ApplicationSet` per cluster) synchronizes manifests from a single source of truth, ensuring policy, RBAC, and workload definitions are identical across regions.
+- **Global traffic management**: Route 53 Application Recovery Controller (ARC) or AWS Global Accelerator routes end-user traffic with health-check–based failover; Kubernetes Services expose workloads via regional NLBs/ALBs registered as weighted or latency-based Route 53 records.
+- **Service mesh federation**: AWS App Mesh or Istio with `ServiceEntry` + `VirtualService` federation (using VPC peering or Transit Gateway) allows cross-region service-to-service calls with mTLS; Istio's `eastwest` gateway pattern is a common EKS implementation.
+- **Stateful data**: active-active requires a globally distributed data store (Aurora Global Database, DynamoDB Global Tables, or ElastiCache Global Datastore); Kubernetes workloads are designed to be stateless or to tolerate eventual consistency; PVCs are regional and should not be shared across clusters.
+- **Policy consistency enforcement**: a central policy pipeline (OPA Conftest in CI + identical Gatekeeper/Kyverno installs per cluster synced via GitOps) ensures admission policies never diverge; a nightly `kubectl diff` pipeline against the GitOps state detects config drift.
+- **Cluster health and failover testing**: GameDay exercises using AWS Fault Injection Simulator (FIS) simulate regional degradation; ARC readiness checks validate that the standby region's replica count, IAM role availability, and DNS TTLs are within acceptable thresholds before failover is triggered.
+- **Operational complexity trade-off**: active-active adds significant operational overhead (data consistency, session affinity, split-brain risk); for most organizations, active-passive with fast promotion is preferable unless RPO/RTO requirements are under ~30 seconds.
+
+---
+
+### Q: Behavioral — Your EKS platform team has invested heavily in Karpenter for node autoscaling, but after six months in production, finance reports that EC2 costs have increased 35% compared to the previous Cluster Autoscaler setup, despite node utilization dashboards showing high efficiency. How do you investigate and resolve this?
+
+**Key points an interviewer wants to hear:**
+
+- **Reframe before reacting**: high utilization with higher cost is not necessarily a Karpenter problem — it may mean Karpenter is *correctly* bin-packing more workloads per node, increasing aggregate spend because the cluster grew, not because Karpenter is inefficient. I'd first normalize cost by workload unit (cost per request, cost per job) rather than absolute EC2 spend.
+- **Instance type audit**: Karpenter's `NodePool` may be selecting newer-generation or memory-optimized instances that cost more per unit than the fixed instance types previously managed by Cluster Autoscaler. I'd pull a `aws ec2 describe-instances` breakdown by instance type over the period and compare weighted average on-demand price per vCPU-hour before and after.
+- **Spot interruption and fallback patterns**: if Spot capacity is constrained, Karpenter falls back to on-demand. I'd check `karpenter_nodes_created_total` labeled by `capacity_type` in Prometheus; a shift from 80% Spot to 40% Spot explains significant cost increase. The fix is tuning `Node
