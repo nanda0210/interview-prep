@@ -4302,3 +4302,74 @@ The official conformance test suite (`go test ./conformance/...`) exercises each
 3. **Shift traffic incrementally** — move 1 %, 5 %, 20 %, 50 %, 100 % — using DNS weights or by updating the `Ingress` resource's `nginx.ingress.kubernetes.io/canary-*` annotations to drain toward the Gateway. Monitor error rates, latency p99, and upstream timeout rates at each step with a bake period (minimum 30 minutes at each increment for stateful workloads).
 4. **Rollback mechanism:** Keep the original `Ingress` resources intact (do not delete) and the old Ingress controller running until 100 % cutover is confirmed stable for ≥ 24 hours. Rolling back is a DNS weight change, achievable in under 60 seconds. Store `Ingress` manifests in Git with a clear deprecation label so they are not accidentally re-applied by CI.
 5. **Validation gates:** Automated conformance checks confirm that every hostname and path combination returns the same HTTP status codes from both stacks. Use synthetic monitoring (Blackbox Exporter or external probes) to catch regressions before shifting the next traffic increment. Only delete `Ingress` resources and decommission the old controller after a full post-migration retrospective.
+
+
+---
+
+## 🗓️ Added 2026-12-29 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-29 00:04 -->
+
+### Q: How does Gateway API's `HTTPRoute` `ResponseHeaderModifier` filter differ from `RequestHeaderModifier`, and what are the security and correctness pitfalls of using each?
+
+**Model Answer:**
+
+`RequestHeaderModifier` mutates headers on the request before it reaches the backend (add, set, or remove headers visible to the upstream service), while `ResponseHeaderModifier` mutates headers on the response before it reaches the client (useful for injecting or stripping CORS, cache-control, or security headers). Key pitfalls include:
+
+- **Order of precedence with backend-set headers:** `ResponseHeaderModifier` at the route level runs after the backend responds, so it can *overwrite* headers the application intentionally sets—teams must decide whether `set` (overwrite) or `add` (append) is appropriate.
+- **Sensitive header leakage:** Using `RequestHeaderModifier` to inject internal auth tokens or trace IDs is common, but if those same headers arrive from untrusted clients and are not explicitly *removed* first, the backend receives attacker-supplied values alongside the injected ones.
+- **Multiple filters accumulating:** Route-level and backendRef-level filters both apply; if both specify a `ResponseHeaderModifier` for the same header, behavior is implementation-defined and may result in duplicate values.
+- **CORS header conflicts:** Implementing CORS via `ResponseHeaderModifier` while the backend also sets `Access-Control-Allow-Origin` will produce duplicate headers, breaking browser enforcement.
+- **Removal of hop-by-hop headers:** Some implementations silently ignore attempts to set or remove headers reserved by HTTP/1.1 (e.g., `Connection`, `Transfer-Encoding`); platforms should validate behavior with conformance tests rather than assuming portability.
+
+---
+
+### Q: A platform team wants to implement request body size limits and connection-level rate limits at the Gateway layer. What are the current Gateway API mechanisms for this, and how would you fill the gaps where the standard API is insufficient?
+
+**Model Answer:**
+
+The standard Gateway API (through v1.2) does **not** have first-class fields for request body size limits or connection-level rate limits; these are intentionally out of scope for the core API and must be addressed through extension points:
+
+- **`BackendTrafficPolicy` / `HTTPRoutePolicy`:** Experimental policies in some implementations (e.g., Envoy Gateway's `ClientTrafficPolicy`) expose per-listener or per-route body size limits and connection concurrency caps, but these are vendor-specific CRDs, not portable standard resources.
+- **`ExtensionRef` filters:** A route-level `ExtensionRef` pointing to an implementation-defined CRD (e.g., an Envoy `EnvoyPatchPolicy` or a Cilium `CiliumEnvoyConfig`) can inject `max_request_bytes` or token-bucket rate-limit configuration at the xDS level.
+- **External rate-limit service:** Route filters can inject a `ratelimit` service call via an `ExtensionRef` backed by a sidecar or external service (e.g., Envoy's external rate-limit gRPC API); this is portable across Envoy-based implementations but requires operating the rate-limit service.
+- **Gap management:** Document which limits are enforced by infrastructure (cloud load balancer) vs. the Gateway controller; set `Gateway` listener `allowedRoutes` to restrict blast radius; and use conformance-testing gates so that migrating to a different implementation doesn't silently lose limits.
+- **Behavioral note:** Even when body limits are configured, implementations differ on whether they return `413` before or after buffering begins, affecting streaming workloads.
+
+---
+
+### Q: Explain the Gateway API `Accepted` versus `Programmed` condition distinction on a `Gateway` object. Why do both exist, and what real-world scenarios produce a state where `Accepted: True` but `Programmed: False`?
+
+**Model Answer:**
+
+- **`Accepted: True`** means the `Gateway` resource is syntactically valid, its `GatewayClass` exists, the controller has claimed it, and the spec is recognized as something the controller can attempt to fulfill.
+- **`Programmed: True`** means the data-plane has been configured and the Gateway is actively serving traffic on at least the specified addresses and ports.
+- The two-phase model exists because provisioning infrastructure is asynchronous and can fail independently of spec validity; separating them gives operators precise failure attribution.
+
+**Scenarios producing `Accepted: True, Programmed: False`:**
+- Cloud load balancer IP allocation is pending (quota exhausted, subnet full, IAM permission missing).
+- TLS certificate referenced via `certificateRefs` exists but the controller cannot read it (missing `ReferenceGrant`, wrong namespace, or the secret lacks a valid cert/key pair).
+- An underlying infrastructure resource (e.g., target group, forwarding rule) was deleted out-of-band and the controller is in a reconcile back-off.
+- The requested port conflicts with a node firewall rule or reserved port on the nodes, so the controller accepted the spec but the port cannot be opened.
+- Controller version skew after an upgrade where new listener modes are recognized as valid spec but the data-plane plugin does not yet support them.
+
+**Operational response:** Inspect `Gateway.status.conditions[Programmed].message` and `status.listeners[*].conditions` for per-listener detail; check controller logs for the reconcile error; use `kubectl events --for gateway/<name>` to see infrastructure-level error messages surfaced as Events.
+
+---
+
+### Q: A team is using `HTTPRoute` with weighted `backendRefs` for a canary rollout and reports that traffic distribution is accurate at low RPS but becomes highly skewed at high RPS when connection pooling is enabled in the client. What is happening and how do you fix it?
+
+**Model Answer:**
+
+The root cause is **connection-level vs. request-level load balancing**. When clients (or intermediary proxies, service meshes, or gRPC stubs) reuse long-lived connections, the Gateway or the client dispatches many requests down a small number of already-established TCP/HTTP2 connections. Weights in `backendRefs` are applied per-request at the proxy layer, but if the client only opens a handful of connections, those connections are statically pinned to whichever backend the initial connection was established to, bypassing per-request weighting.
+
+**Diagnosis steps:**
+1. Measure per-connection vs. per-request distribution using access logs split by upstream address.
+2. Check whether the data-plane uses per-connection or per-request load balancing for the protocol in use (HTTP/2 multiplexing is especially susceptible).
+3. Confirm whether the client is a gRPC stub with a channel pool, an SDK with keep-alive, or an internal proxy.
+
+**Fixes:**
+- For HTTP/2 and gRPC, ensure the Gateway performs **request-level** (not connection-level) load balancing—most Envoy-based implementations do this by default on HTTP/2 upstreams when endpoints are configured correctly.
+- Reduce client-side connection pool size or set aggressive `max_requests_per_connection` limits so connections cycle more frequently (via `BackendTrafficPolicy` or equivalent CRD).
+- Use service-mesh-level (e.g., Istio `DestinationRule`) load balancing in front of the canary backends if the Gateway only does connection-level balancing for the protocol.
+- Validate by injecting short-lived clients (e.g., per-request `curl` calls) to establish the true request-level baseline before concluding the Gateway weights are misconfigured.

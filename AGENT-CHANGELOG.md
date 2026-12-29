@@ -1885,3 +1885,21 @@ _Committed & pushed: yes_
 - Describe how you would implement and test a safe, gradual traffic migration from an `Ingress`-based setup to Gateway API `HTTPRoute` with no downtime, including rollback capability.
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-29 00:04:48
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (7922 chars)
+- A production EKS cluster's Karpenter node provisioner is launching nodes correctly, but pods remain in `Pending` state for several minutes after the node joins the cluster. How do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes GPU and accelerated compute workloads at scale — ensuring efficient bin-packing, isolation, driver compatibility, and cost control across multiple teams?
+- Behavioral — Your EKS platform team has just completed a major architectural shift to fully private EKS clusters (no public endpoint), and several application teams are now blocked because their existing CI/CD pipelines can no longer reach the Kubernetes API. How do you lead the resolution?
+- A production EKS cluster's pods are intermittently failing with `i/o timeout` errors specifically when reaching AWS API endpoints (e.g., S3, STS, ECR) via VPC endpoints, but direct internet-routed calls from the same VPC succeed. How do you systematically diagnose and resolve this?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (7625 chars)
+- How does Gateway API's `HTTPRoute` `ResponseHeaderModifier` filter differ from `RequestHeaderModifier`, and what are the security and correctness pitfalls of using each?
+- A platform team wants to implement request body size limits and connection-level rate limits at the Gateway layer. What are the current Gateway API mechanisms for this, and how would you fill the gaps where the standard API is insufficient?
+- Explain the Gateway API `Accepted` versus `Programmed` condition distinction on a `Gateway` object. Why do both exist, and what real-world scenarios produce a state where `Accepted: True` but `Programmed: False`?
+- A team is using `HTTPRoute` with weighted `backendRefs` for a canary rollout and reports that traffic distribution is accurate at low RPS but becomes highly skewed at high RPS when connection pooling is enabled in the client. What is happening and how do you fix it?
+
+_Committed & pushed: yes_

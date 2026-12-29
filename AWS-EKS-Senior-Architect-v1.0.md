@@ -9118,3 +9118,58 @@ This is a governance gap that requires detective, corrective, and preventive lay
 - **Reframe before reacting**: high utilization with higher cost is not necessarily a Karpenter problem — it may mean Karpenter is *correctly* bin-packing more workloads per node, increasing aggregate spend because the cluster grew, not because Karpenter is inefficient. I'd first normalize cost by workload unit (cost per request, cost per job) rather than absolute EC2 spend.
 - **Instance type audit**: Karpenter's `NodePool` may be selecting newer-generation or memory-optimized instances that cost more per unit than the fixed instance types previously managed by Cluster Autoscaler. I'd pull a `aws ec2 describe-instances` breakdown by instance type over the period and compare weighted average on-demand price per vCPU-hour before and after.
 - **Spot interruption and fallback patterns**: if Spot capacity is constrained, Karpenter falls back to on-demand. I'd check `karpenter_nodes_created_total` labeled by `capacity_type` in Prometheus; a shift from 80% Spot to 40% Spot explains significant cost increase. The fix is tuning `Node
+
+
+---
+
+## 🗓️ Added 2026-12-29 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-29 00:04 -->
+
+### Q: A production EKS cluster's Karpenter node provisioner is launching nodes correctly, but pods remain in `Pending` state for several minutes after the node joins the cluster. How do you systematically diagnose and resolve this?
+
+**Key diagnostic steps and root causes to cover:**
+
+- **Node readiness delay:** Check `kubectl describe node <node>` for `NotReady` conditions and inspect kubelet/containerd startup times; large AMIs or slow instance store formatting can add 60–120 s before the node is schedulable.
+- **DaemonSet blocking:** If a DaemonSet (e.g., Datadog, Calico) has no resource limits and is itself pending on the new node, the node may be `SchedulingDisabled` via node taint until the DaemonSet pod is `Running`. Confirm with `kubectl get pods -A -o wide --field-selector spec.nodeName=<node>`.
+- **VPC CNI warm-pool exhaustion:** The AWS VPC CNI pre-allocates ENIs/IPs; on a fresh node it must attach ENIs and allocate secondary IPs before pods can get IPs. Check `aws-node` pod logs for `InsufficientCidrBlocks` or `MaxENI` errors; tune `WARM_IP_TARGET` and `MINIMUM_IP_TARGET` environment variables, or enable prefix delegation.
+- **Custom launch template / user data latency:** If user data runs `aws s3 cp` or installs agents, it delays kubelet registration. Move heavy bootstrapping to AMI baking (custom AMIs via EC2 Image Builder) rather than runtime user data.
+- **Karpenter consolidation thrash:** Verify `consolidationPolicy` isn't immediately trying to terminate the new node before pods bind. Use `kubectl logs -n karpenter` and check for rapid provision/deprovision cycles.
+- **Resolution pattern:** Enable Karpenter `--feature-gates=SpotToSpotConsolidation`, pre-bake AMIs with agents, set `MINIMUM_IP_TARGET` ≥ max pod density per node, and instrument node-join latency as a custom CloudWatch metric with an alarm threshold.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes GPU and accelerated compute workloads at scale — ensuring efficient bin-packing, isolation, driver compatibility, and cost control across multiple teams?
+
+**Architecture pillars:**
+
+- **Node provisioning:** Use Karpenter `NodePool` resources with `instance-category: g,p,trn` selectors and `limits.nvidia.com/gpu` capacity caps per team namespace to prevent runaway GPU allocation. Use separate NodePools for A10G (inference) vs. A100/H100 (training) with appropriate taints (`gpu-type: a100:NoSchedule`).
+- **Driver and plugin management:** Deploy the NVIDIA device plugin via Helm with a DaemonSet scoped to GPU nodes using `nodeSelector: nvidia.com/gpu.present: "true"`. Pin driver versions in a custom GPU-optimized EKS-optimized AMI to avoid driver/CUDA incompatibility across cluster upgrades; manage AMI lifecycle with EC2 Image Builder pipelines.
+- **Resource isolation:** Enforce `resources.limits.nvidia.com/gpu: N` in every GPU workload via a Kyverno policy (mutating + validating); prevent fractional GPU sharing unless explicitly using NVIDIA MIG (Multi-Instance GPU) profiles, which must be configured at the AMI/node level and exposed as separate resource types (`nvidia.com/mig-1g.10gb`).
+- **Bin-packing and scheduling:** Set Karpenter `consolidationPolicy: WhenUnderutilized` with a conservative `consolidateAfter: 5m` for GPU nodes given high restart cost; use `topologySpreadConstraints` to distribute multi-node training jobs across AZs; integrate Volcano or the Kubernetes JobSet API for gang scheduling to prevent partial job deadlock.
+- **Cost control:** Tag GPU NodeClaims with team and project labels; feed into Kubecost or OpenCost with per-GPU cost allocation. Use EC2 Capacity Reservations or Savings Plans for baseline training capacity, spot for interruptible training jobs with checkpoint/resume logic, and on-demand for inference SLA workloads.
+- **Observability:** Deploy DCGM Exporter as a DaemonSet on GPU nodes; ship `DCGM_FI_DEV_GPU_UTIL`, `DCGM_FI_DEV_MEM_COPY_UTIL`, and `DCGM_FI_DEV_NVLINK_BANDWIDTH` metrics to CloudWatch via ADOT; alert on sustained <30% GPU utilization to identify idle reserved capacity.
+
+---
+
+### Q: Behavioral — Your EKS platform team has just completed a major architectural shift to fully private EKS clusters (no public endpoint), and several application teams are now blocked because their existing CI/CD pipelines can no longer reach the Kubernetes API. How do you lead the resolution?
+
+**Strong answer structure:**
+
+- **Immediate unblocking (day 1):** Convene a rapid war-room with pipeline owners and security; stand up a temporary bastion or SSM Session Manager port-forward through a VPC-resident jump host as an emergency unblock — not a permanent solution — with a documented 2-week sunset date.
+- **Root cause acknowledgment:** Acknowledge that the platform team should have inventoried all API consumers and tested pipeline connectivity in a staging environment before the cutover. Own the gap in change management process rather than blaming teams for not adapting faster.
+- **Durable solution design:** Implement AWS PrivateLink for the EKS API endpoint. Establish Transit Gateway peering or VPC peering between the cluster VPC and CI/CD tool VPCs (GitHub Actions self-hosted runners, Jenkins, GitLab runners, Argo CD). Alternatively, deploy Argo CD inside the cluster in pull-mode, eliminating the need for CI pipelines to reach the API directly — the CD tool operates from within the cluster boundary.
+- **Process fix:** Introduce an "API consumer registry" as part of the cluster design checklist. Any future network topology change must include a blast-radius analysis against this registry with sign-off from affected teams before execution.
+- **Communication:** Send a postmortem (blameless) to all affected teams within 48 hours; include the timeline, root cause, remediation taken, and process improvements. Use it to build trust rather than deflect.
+
+---
+
+### Q: A production EKS cluster's pods are intermittently failing with `i/o timeout` errors specifically when reaching AWS API endpoints (e.g., S3, STS, ECR) via VPC endpoints, but direct internet-routed calls from the same VPC succeed. How do you systematically diagnose and resolve this?
+
+**Diagnostic approach:**
+
+- **VPC endpoint policy evaluation:** The first suspect is a restrictive VPC endpoint resource policy. Run `aws ec2 describe-vpc-endpoints --filters Name=vpc-id,Values=<vpc>` and inspect the policy documents; a common mistake is a policy that only allows `aws:PrincipalOrgID` or specific account ARNs, inadvertently blocking IRSA-assumed role sessions from federated principals.
+- **Route table association:** Confirm that the private route tables for every subnet hosting EKS nodes have an entry pointing `com.amazonaws.<region>.<service>` traffic to the VPC endpoint, not the NAT gateway. Missing associations on newly added subnets (e.g., after a subnet expansion) are a frequent cause of intermittent failures where only some pods — scheduled to the new subnets — are affected.
+- **Security group on the endpoint:** VPC interface endpoints have their own security group. Verify it allows inbound 443 from the node security group and the pod CIDR. Use VPC Reachability Analyzer between a node ENI and the endpoint ENI to get a deterministic path analysis.
+- **DNS resolution race:** Interface VPC endpoints rely on private DNS (`*.s3.<region>.amazonaws.com` resolves to endpoint IPs). Confirm that `enablePrivateDns: true` is set on the endpoint and that the VPC has `enableDnsHostnames` and `enableDnsSupport` both true. If using a custom DNS resolver (e.g., Route 53 Resolver outbound rules), ensure it doesn't forward AWS service domains to an external resolver that returns public IPs.
+- **Intermittency pattern:** If failures correlate with specific AZs, the endpoint may be missing an ENI in that
