@@ -9173,3 +9173,58 @@ This is a governance gap that requires detective, corrective, and preventive lay
 - **Security group on the endpoint:** VPC interface endpoints have their own security group. Verify it allows inbound 443 from the node security group and the pod CIDR. Use VPC Reachability Analyzer between a node ENI and the endpoint ENI to get a deterministic path analysis.
 - **DNS resolution race:** Interface VPC endpoints rely on private DNS (`*.s3.<region>.amazonaws.com` resolves to endpoint IPs). Confirm that `enablePrivateDns: true` is set on the endpoint and that the VPC has `enableDnsHostnames` and `enableDnsSupport` both true. If using a custom DNS resolver (e.g., Route 53 Resolver outbound rules), ensure it doesn't forward AWS service domains to an external resolver that returns public IPs.
 - **Intermittency pattern:** If failures correlate with specific AZs, the endpoint may be missing an ENI in that
+
+
+---
+
+## 🗓️ Added 2026-12-29 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-29 21:43 -->
+
+### Q: A production EKS cluster's pods are failing with `OOMKilled` events at an increasing rate after a recent cluster upgrade, even though application code and resource requests have not changed. How do you systematically diagnose and resolve this?
+
+**Key diagnostic and resolution points:**
+
+- **Confirm kernel/cgroup change impact:** EKS version upgrades often include new AL2/AL2023 AMIs with updated kernels. Linux kernel 5.x+ and cgroup v2 (default on AL2023) report memory accounting differently — previously excluded kernel memory and page cache may now count against container limits, causing apparent OOMKills without actual application memory growth.
+- **Check effective cgroup version on nodes:** `kubectl debug node/<node> -it --image=busybox` → check `/proc/cgroups` or run `stat -fc %T /sys/fs/cgroup`. If migrating from cgroupv1 to cgroupv2, memory accounting behavior changed and limits need recalibration.
+- **Review VPA and HPA interaction:** If Vertical Pod Autoscaler is in "Off" mode providing recommendations, compare recommended `limits.memory` vs actual configured values — post-upgrade memory pressure may now be real.
+- **Correlate OOMKill signals:** Use `kubectl get events --field-selector reason=OOMKilling`, CloudWatch Container Insights `container_memory_working_set` vs `container_memory_limit` metrics, and node-level `dmesg` output (via SSM Session Manager) to identify whether the OOM killer is triggered at container or node level.
+- **Check kube-reserved and system-reserved eviction thresholds:** New EKS AMIs may ship with updated `kubelet` bootstrap configurations increasing reserved memory, effectively reducing allocatable memory available to pods.
+- **Resolution path:** Short-term — increase memory limits for affected workloads based on observed working set. Medium-term — tune `kube-reserved` per node class using Karpenter `NodeClass` kubelet config overrides. Long-term — instrument applications with JVM/runtime heap metrics to establish accurate baselines, and enforce VPA in "Auto" mode per namespace.
+- **Behavioral signal:** Proactively document the cgroup v2 migration impact in your platform changelog and provide per-language (JVM, Node.js, Go) memory configuration guidance to application teams.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes RBAC hygiene at scale — ensuring least-privilege access, detecting privilege drift, and preventing ClusterRole escalation across hundreds of teams?
+
+**Architecture and enforcement layers:**
+
+- **Namespace-scoped Role/RoleBinding by default:** Platform policy mandates that application teams receive only namespace-scoped `Role` and `RoleBinding` objects — never `ClusterRole` bindings unless explicitly approved via GitOps PR review with security sign-off. Use OPA/Gatekeeper or Kyverno to deny `ClusterRoleBinding` subjects that are non-platform service accounts.
+- **IAM-to-RBAC mapping governance:** Manage `aws-auth` ConfigMap (or EKS Access Entries on 1.29+) exclusively via GitOps (Flux/ArgoCD). Access Entries API is preferred as it is auditable through CloudTrail and removes the operational risk of ConfigMap corruption. Each IAM role maps to a Kubernetes group, and groups are bound to curated RBAC roles — never to `cluster-admin`.
+- **Drift detection:** Deploy `rbac-lookup` or `kubectl-who-can` as a periodic CronJob and ship results to a SIEM (e.g., OpenSearch). Use Falco rules to alert on runtime API calls that match high-privilege verbs (`create`, `delete`, `patch`) against sensitive resources (`secrets`, `rolebindings`, `clusterrolebindings`) from unexpected principals.
+- **Escalation prevention:** Kubernetes natively prevents privilege escalation (a user cannot grant rights they don't have), but validate this with admission control — Kyverno `ClusterPolicy` can block `RoleBinding` or `ClusterRoleBinding` creation if the referenced `ClusterRole` contains escalation-risk verbs (`escalate`, `bind`, `impersonate`).
+- **Audit log analysis:** Enable EKS control plane audit logs, ship to CloudWatch Logs, and create Metric Filters + alarms for `verb=create&resource=clusterrolebindings` and any `impersonate` verbs. Feed into Security Hub custom findings.
+- **Periodic recertification:** Automate a quarterly RBAC audit report (via `kubectl get rolebindings,clusterrolebindings -A -o json` piped through a Policy-as-Code scanner) and require team leads to re-approve existing bindings — bindings with no re-approval are removed by platform automation.
+- **Developer experience:** Provide a self-service Backstage portal where teams request specific RBAC capabilities mapped to pre-approved Role templates, eliminating the temptation to request `cluster-admin` for convenience.
+
+---
+
+### Q: Behavioral — Your EKS platform team is managing a fleet of 80+ clusters when a critical CVE is disclosed in the `containerd` runtime with an active exploit. Leadership expects full remediation within 48 hours. Walk me through how you lead the response.
+
+**Response leadership framework:**
+
+- **Immediate triage (0–2 hours):** Convene a war room with security, platform engineering, and application owners. Assess CVE severity, exploit vector (requires local access vs. remote), and whether EKS-managed AMIs are affected — AWS typically publishes EKS AMI changelogs and security bulletins within hours for critical CVEs. Check AWS Security Bulletins and EKS release notes.
+- **Blast radius scoping:** Use a cluster inventory (from Terraform state or AWS Config) to enumerate all clusters by EKS version and node AMI ID. Cross-reference against the patched AMI version. Clusters running multi-tenant workloads or internet-facing services are P0 — single-tenant internal clusters may be P1.
+- **Remediation strategy:** For Managed Node Groups — use rolling AMI updates via `aws eks update-nodegroup-version` or Terraform apply, which respects PodDisruptionBudgets and drains nodes safely. For Karpenter-managed nodes — update the `EC2NodeClass` AMI selector to the patched AMI family and perform a rolling `kubectl delete node` on existing nodes to trigger reprovisioning; Karpenter will schedule replacements automatically.
+- **Parallelism and risk management:** Divide clusters into waves (10 clusters per wave) ordered by risk tier. Automate the update trigger via a pipeline (GitHub Actions / Jenkins) with per-cluster health checks (all Deployments `Available`, no pending pods) as a gate before proceeding to the next wave.
+- **Communication cadence:** Issue stakeholder updates every 4 hours: clusters remediated, clusters in progress, blockers. Publish a live dashboard (AWS Systems Manager Fleet Manager or internal tooling) so application owners have visibility without needing to contact the platform team.
+- **Post-incident action:** Document the full timeline in a blameless PIR. Use the event to justify investing in an automated vulnerability-triggered rolling update pipeline so future CVE responses require no manual intervention for the patching step.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes readiness and liveness probe correctness — ensuring probes are present, tuned appropriately, and not causing cascading restarts or false-positive evictions in production?
+
+**Design and enforcement strategy:**
+
+- **Policy enforcement at admission:** Use Kyverno `ClusterPolicy` or OPA/Gatekeeper constraints to require that every container in a `Deployment`, `StatefulSet`, or `DaemonSet` spec defines both a `readinessProbe` and a `livenessProbe`. A `startupProbe` is required for containers with known slow initialization (detected heuristically by high `initialDelaySeconds` values on liveness probes). Block workloads missing probes from reaching production namespaces.
+- **Probe parameter guardrails:** Enforce policy constraints on probe parameters to prevent common anti-patterns: `periodSeconds` must be ≥ 5, `failureThreshold` must be ≥ 3, `timeoutSeconds` must be ≥ 2, and `initialDelaySeconds` on `livenessProbe` must be ≥ 10 (to prevent kill-before-ready loops). These are configurable per namespace tier (strict for prod,

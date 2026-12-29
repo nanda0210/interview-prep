@@ -1903,3 +1903,21 @@ _Committed & pushed: yes_
 - A team is using `HTTPRoute` with weighted `backendRefs` for a canary rollout and reports that traffic distribution is accurate at low RPS but becomes highly skewed at high RPS when connection pooling is enabled in the client. What is happening and how do you fix it?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-29 21:44:24
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8264 chars)
+- A production EKS cluster's pods are failing with `OOMKilled` events at an increasing rate after a recent cluster upgrade, even though application code and resource requests have not changed. How do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes RBAC hygiene at scale — ensuring least-privilege access, detecting privilege drift, and preventing ClusterRole escalation across hundreds of teams?
+- Behavioral — Your EKS platform team is managing a fleet of 80+ clusters when a critical CVE is disclosed in the `containerd` runtime with an active exploit. Leadership expects full remediation within 48 hours. Walk me through how you lead the response.
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes readiness and liveness probe correctness — ensuring probes are present, tuned appropriately, and not causing cascading restarts or false-positive evictions in production?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (7524 chars)
+- How does Gateway API's `HTTPRoute` `URLRewrite` filter interact with `path.replacePrefixMatch` when the matched path contains regex-like characters or trailing slashes, and what are the common bugs this introduces?
+- What is the Gateway API `ListenerStatus.attachedRoutes` field, how is it computed, and what should a platform team monitor it for in production?
+- A team wants to progressively migrate traffic from an in-cluster legacy service to an external managed API (outside the cluster) using Gateway API. What are the exact mechanisms and limitations you would use?
+- How does the Gateway API conformance test suite work, what does it mean for a controller to claim "Extended" conformance, and how should a platform team validate conformance claims before adopting a new implementation?
+
+_Committed & pushed: yes_

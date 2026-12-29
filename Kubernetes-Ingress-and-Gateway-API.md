@@ -4373,3 +4373,60 @@ The root cause is **connection-level vs. request-level load balancing**. When cl
 - Reduce client-side connection pool size or set aggressive `max_requests_per_connection` limits so connections cycle more frequently (via `BackendTrafficPolicy` or equivalent CRD).
 - Use service-mesh-level (e.g., Istio `DestinationRule`) load balancing in front of the canary backends if the Gateway only does connection-level balancing for the protocol.
 - Validate by injecting short-lived clients (e.g., per-request `curl` calls) to establish the true request-level baseline before concluding the Gateway weights are misconfigured.
+
+
+---
+
+## 🗓️ Added 2026-12-29 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-29 21:44 -->
+
+### Q: How does Gateway API's `HTTPRoute` `URLRewrite` filter interact with `path.replacePrefixMatch` when the matched path contains regex-like characters or trailing slashes, and what are the common bugs this introduces?
+
+**Key points an interviewer wants to hear:**
+
+- `replacePrefixMatch` strips the matched prefix and substitutes the new prefix, but it operates on the **literal matched prefix string** — there is no regex engine involved, so characters like `.` or `*` in paths are treated literally, not as patterns.
+- A common bug: matching `/api/v1` and rewriting to `/v1` works for `/api/v1/users`, but if the backend expects a trailing slash (e.g., `/v1/users` vs `/v1users`), the rewrite may concatenate incorrectly depending on the implementation — specifically when the matched path ends without a `/` and the remaining path begins without one.
+- Implementations are required to follow the spec: the matched prefix is replaced exactly, so `/api/v1` → `/v1` on request path `/api/v1/users` yields `/v1/users`, but on `/api/v1` (exact) yields `/v1` with no trailing slash, which may 404 on some frameworks expecting `/v1/`.
+- A subtle issue occurs when two listeners or rules partially share a prefix (`/api` and `/api/v1`): the more specific rule should win per precedence rules, but a rewrite on the less-specific rule can still fire if the more specific rule is missing, silently transforming paths the team doesn't expect.
+- **Mitigation**: always test rewrite behavior with and without trailing slashes; use exact path matches where precision is required; add integration tests that assert the full forwarded path in backend logs, not just the HTTP response code.
+- Operationally, enable access logs on the data-plane (e.g., Envoy's `%REQ(:PATH)%` and `%REQ(X-FORWARDED-PREFIX)%`) to verify what path the backend actually receives after rewriting.
+
+---
+
+### Q: What is the Gateway API `ListenerStatus.attachedRoutes` field, how is it computed, and what should a platform team monitor it for in production?
+
+**Key points an interviewer wants to hear:**
+
+- `ListenerStatus.attachedRoutes` is an integer on each listener in `Gateway.status.listeners[]` that reflects how many routes (of any kind — `HTTPRoute`, `TLSRoute`, `TCPRoute`, etc.) have **successfully attached** to that listener — i.e., they reference the listener via `parentRef`, pass validation, and are admitted by the Gateway controller.
+- It is computed by the Gateway controller, not by route controllers; a route author sees attachment status in `HTTPRoute.status.parents[].conditions` (the `Accepted` condition), while the operator sees the aggregate count on the Gateway.
+- **Why monitor it**: a sudden drop to 0 indicates all routes have detached — common causes are a listener hostname or port change that invalidates existing `parentRef` selectors, a `ReferenceGrant` deletion, or a controller bug after upgrade.
+- An unexpected *increase* can signal a misconfigured or malicious tenant route attaching to a shared listener it shouldn't reach — important in multi-tenant clusters.
+- Platform teams should alert on `attachedRoutes == 0` for any listener that is expected to serve traffic, and track the metric over time to catch gradual route leakage or orphan routes.
+- Pairing this with the `gateway_api_gateway_routes_total` Prometheus metric (exposed by some implementations) gives a richer signal than polling the status field alone.
+
+---
+
+### Q: A team wants to progressively migrate traffic from an in-cluster legacy service to an external managed API (outside the cluster) using Gateway API. What are the exact mechanisms and limitations you would use?
+
+**Key points an interviewer wants to hear:**
+
+- Gateway API supports **`backendRefs` with weighted targets**, so you can split traffic between the in-cluster `Service` and an external endpoint — but the external target must be reachable. The standard mechanism is to create a Kubernetes `Service` of type `ExternalName` (or use a `ServiceEntry` in Istio meshes) pointing to the external hostname, then reference it as a `backendRef`.
+- Alternatively, some implementations support `backendRefs` with a `group: gateway.networking.k8s.io` and `kind: Backend` (experimental) or vendor-specific `BackendReference` extensions that accept a URL directly — check conformance before relying on this.
+- **Limitation**: `ExternalName` services do not support `targetPort` remapping and have known issues with TLS SNI (the SNI presented to the backend is the `ExternalName` CNAME, not the original hostname), which can break HTTPS backends; use `BackendTLSPolicy` to explicitly set the SNI if supported.
+- For traffic shifting, start at 95/5 (legacy/external), validate error rates and latency in both directions, then step to 80/20, 50/50, 0/100 — use `HTTPRoute` weight changes (a single field edit) for each step, minimizing blast radius.
+- **Observability gap**: external backends won't emit in-cluster metrics, so ensure the Gateway's access logs and upstream response time metrics are captured before cutting over, to establish a baseline.
+- Once migration is complete, remove the legacy `backendRef` and the `ExternalName` service; leaving orphaned services with 0 weight still consume DNS resolution cycles on every request in some implementations.
+
+---
+
+### Q: How does the Gateway API conformance test suite work, what does it mean for a controller to claim "Extended" conformance, and how should a platform team validate conformance claims before adopting a new implementation?
+
+**Key points an interviewer wants to hear:**
+
+- The Gateway API project ships an **official conformance test suite** (`sigs.k8s.io/gateway-api/conformance`) that implementations run against a real cluster; tests are tagged with `SupportedFeatures` strings (e.g., `HTTPRouteQueryParamMatching`, `HTTPRouteResponseHeaderModification`) organized into **Core**, **Extended**, and **Implementation-specific** tiers.
+- **Core** features must be supported to claim any conformance; **Extended** features are optional but standardized — an implementation claiming `Extended` for a specific feature must pass all tests tagged with that feature; **Implementation-specific** features are outside the spec and carry no portability guarantee.
+- Implementations submit a conformance report (a YAML file) to the Gateway API repo; the project publishes these at `gateway-api.sigs.k8s.io/implementations` — platform teams should read the report for the **exact version** they intend to deploy, not a newer or older one.
+- **Validation steps before adoption**: (1) run the conformance suite yourself against the target cluster version and implementation version — don't trust a stale report; (2) check which Extended features your platform actually needs (e.g., `HTTPRouteMethodMatching`, `HTTPRouteRequestMirror`) and verify they appear as passing; (3) review open GitHub issues tagged with the implementation name in the Gateway API repo for known failing tests.
+- A common trap: an implementation may pass conformance for Gateway API v1.0 but not v1.1 — conformance reports are version-specific, so a cluster upgrade that bumps the CRD version can expose gaps.
+- Behavioral: even a fully conformant implementation has latitude in *how* it provisions infrastructure (e.g., one LB per Gateway vs. shared), which affects cost and HA design — conformance tests do not cover infrastructure topology, only data-plane behavior.
