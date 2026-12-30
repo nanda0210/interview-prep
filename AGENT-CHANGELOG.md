@@ -1921,3 +1921,21 @@ _Committed & pushed: yes_
 - How does the Gateway API conformance test suite work, what does it mean for a controller to claim "Extended" conformance, and how should a platform team validate conformance claims before adopting a new implementation?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-30 23:43:38
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8171 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes VerticalPodAutoscaler (VPA) adoption at scale — ensuring right-sizing without destabilizing production workloads?
+- A production EKS cluster's pods are intermittently failing with `kubectl exec` and `kubectl logs` returning `error executing command in container` or `Error from server: error dialing backend: dial tcp <node-IP>:10250` — how do you systematically diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes custom resource definition (CRD) lifecycle safety at scale — ensuring CRD upgrades, schema changes, and removals don't silently break platform stability?
+- Behavioral — Your EKS platform team delivers a highly reliable shared cluster platform, but a post-incident review reveals that a single noisy-neighbor workload caused a cluster-wide DNS resolution degradation that lasted 47 minutes before detection. How do you lead the retrospective and redesign the platform's resilience posture?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (6913 chars)
+- How does Gateway API's `HTTPRoute` `RequestRedirect` filter differ from a `URLRewrite` filter, and when should a platform team choose one over the other?
+- A team wants to serve traffic on a wildcard hostname (`*.example.com`) via `HTTPRoute` while also having a more specific route for `api.example.com`. Explain the exact hostname matching precedence rules and any caveats.
+- Describe how you would implement and validate a path-based traffic split where 10% of requests to `/checkout` are routed to a new experimental service, ensuring the split is statistically meaningful in load tests.
+- A platform team is considering using Gateway API's experimental `Infrastructure` field on `GatewayClass` to provision cloud load balancers via a custom controller. What are the design responsibilities of such a controller, and what failure modes should be anticipated?
+
+_Committed & pushed: yes_

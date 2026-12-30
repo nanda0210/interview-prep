@@ -4430,3 +4430,58 @@ The root cause is **connection-level vs. request-level load balancing**. When cl
 - **Validation steps before adoption**: (1) run the conformance suite yourself against the target cluster version and implementation version — don't trust a stale report; (2) check which Extended features your platform actually needs (e.g., `HTTPRouteMethodMatching`, `HTTPRouteRequestMirror`) and verify they appear as passing; (3) review open GitHub issues tagged with the implementation name in the Gateway API repo for known failing tests.
 - A common trap: an implementation may pass conformance for Gateway API v1.0 but not v1.1 — conformance reports are version-specific, so a cluster upgrade that bumps the CRD version can expose gaps.
 - Behavioral: even a fully conformant implementation has latitude in *how* it provisions infrastructure (e.g., one LB per Gateway vs. shared), which affects cost and HA design — conformance tests do not cover infrastructure topology, only data-plane behavior.
+
+
+---
+
+## 🗓️ Added 2026-12-30 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-30 23:43 -->
+
+### Q: How does Gateway API's `HTTPRoute` `RequestRedirect` filter differ from a `URLRewrite` filter, and when should a platform team choose one over the other?
+
+**Answer:**
+- **`RequestRedirect`** returns a 3xx HTTP response to the client, instructing the browser or caller to re-issue the request to a new URL; the redirect is client-visible and costs an extra round-trip.
+- **`URLRewrite`** silently rewrites the request URL before forwarding it upstream; the client never sees the new path/hostname and there is no extra round-trip.
+- Use `RequestRedirect` for permanent or temporary canonical URL changes (HTTP→HTTPS enforcement, `www` → apex domain, legacy path deprecation) where SEO, bookmarks, or caching semantics matter.
+- Use `URLRewrite` when the backend expects a different path than what clients publish (e.g., strip a path prefix before hitting an internal API, or rewrite the `Host` header to match a backend's vhost config).
+- A common pitfall: using `RequestRedirect` when both filter types are set on the same rule — the spec forbids combining them, and controllers should mark the route `Accepted: False` with reason `UnsupportedValue`.
+- For HTTP→HTTPS redirection, `RequestRedirect` with `scheme: https` and `statusCode: 301` is the idiomatic Gateway API pattern; embedding it at the listener level (e.g., a port-80 `HTTPRoute` on a dedicated listener) keeps TLS concerns separated from application routes.
+
+---
+
+### Q: A team wants to serve traffic on a wildcard hostname (`*.example.com`) via `HTTPRoute` while also having a more specific route for `api.example.com`. Explain the exact hostname matching precedence rules and any caveats.
+
+**Answer:**
+- Gateway API specifies that **more specific hostnames always win**: an exact match (`api.example.com`) takes precedence over a wildcard (`*.example.com`) regardless of rule order or which `HTTPRoute` object was created first.
+- Wildcard matching is **single-label only** — `*.example.com` matches `api.example.com` but not `v1.api.example.com`; a second wildcard level requires a separate `*.api.example.com` hostname.
+- When an `HTTPRoute` declares both an exact and a wildcard hostname, the controller must evaluate each inbound hostname against all routes and pick the most specific match per request, not per route.
+- If two routes have equal hostname specificity (e.g., both declare `*.example.com`), path and header match precision acts as the tiebreaker per the route rule ordering rules.
+- A `Gateway` listener's `hostname` field acts as a **filter**: an `HTTPRoute` whose hostnames do not intersect with the listener hostname will not attach, and `ListenerStatus.attachedRoutes` will not include it.
+- Operational caveat: wildcard TLS certificates must cover both the wildcard listener hostname and be present in the `Gateway`'s `certificateRefs`; forgetting to include the cert for the specific subdomain causes TLS handshake failures even if routing is correct.
+
+---
+
+### Q: Describe how you would implement and validate a path-based traffic split where 10% of requests to `/checkout` are routed to a new experimental service, ensuring the split is statistically meaningful in load tests.
+
+**Answer:**
+- Define an `HTTPRoute` with a single rule matching path prefix `/checkout` and two `backendRefs`: the stable service with `weight: 90` and the experimental service with `weight: 10`.
+- Gateway API weights are **proportional, not percentage**: if only one backend is healthy, all traffic goes there regardless of weight, so health checks on both services must be validated first.
+- Statistical validity requires sufficient request volume — with a 90/10 split, at least ~1,000 requests are needed to observe ~100 experimental hits and reduce sampling noise below 5%; factor this into load test duration and RPS.
+- Use distinct metrics labels (e.g., Envoy `cluster_name` or Istio telemetry `destination_service`) to verify actual distribution, not just expected distribution — controllers implement weights at the endpoint selection level and rounding on small batches can skew short tests.
+- Validate that the load test tool is **not** reusing a single long-lived connection per worker thread; HTTP/1.1 keep-alive concentrates all requests on one upstream connection, causing the split to appear 0/100 until a new connection is opened.
+- For exact reproducibility, consider supplementing with header-based routing (`X-Experiment: true`) so QA can deterministically target the experimental backend without probabilistic interference.
+- After validation, promote by adjusting weights incrementally (50/50 → 90/10 reversed → 0/100) rather than a single jump, and monitor error rate and p99 latency at each step.
+
+---
+
+### Q: A platform team is considering using Gateway API's experimental `Infrastructure` field on `GatewayClass` to provision cloud load balancers via a custom controller. What are the design responsibilities of such a controller, and what failure modes should be anticipated?
+
+**Answer:**
+- A custom `GatewayClass` controller must watch `Gateway` objects whose `spec.gatewayClassName` references its class, reconcile them against cloud provider APIs (e.g., AWS NLB, GCP HTTPS LB), and reflect status back via `Gateway.status.conditions` (`Accepted`, `Programmed`) and `status.addresses`.
+- The controller must implement **idempotent reconciliation**: cloud API calls may fail transiently, so each reconcile loop should check existing infrastructure state before creating new resources to avoid duplicate load balancers.
+- **Finalizer management** is critical: the controller should add a finalizer to `Gateway` objects on creation and remove it only after successfully deprovisioning the cloud resource; skipping this causes orphaned cloud load balancers on `kubectl delete gateway`.
+- Cloud API rate limits (e.g., AWS EC2 describe-instance-status quotas) can throttle reconciliation under high `Gateway` churn; implement exponential back-off and use controller-runtime's `RateLimitingQueue`.
+- Address propagation lag is a common failure mode: the cloud LB may take 2–5 minutes to become addressable, during which `Gateway.status.addresses` is empty and downstream `HTTPRoute` attachment appears pending — expose this via a `Programmed: False / Reason: AddressNotAssigned` condition with an informative message.
+- Drift detection is often overlooked: an operator may manually delete the cloud LB via the console; the controller must detect this on reconcile (e.g., 404 from cloud API) and re-provision or surface an alert rather than silently serving stale status.
+- Security consideration: the controller's service account needs cloud IAM permissions scoped to the minimum required (create/delete/describe LB, manage target groups); overly broad permissions violate least-privilege and are a common audit finding.

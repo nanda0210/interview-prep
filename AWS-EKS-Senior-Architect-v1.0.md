@@ -9228,3 +9228,62 @@ This is a governance gap that requires detective, corrective, and preventive lay
 
 - **Policy enforcement at admission:** Use Kyverno `ClusterPolicy` or OPA/Gatekeeper constraints to require that every container in a `Deployment`, `StatefulSet`, or `DaemonSet` spec defines both a `readinessProbe` and a `livenessProbe`. A `startupProbe` is required for containers with known slow initialization (detected heuristically by high `initialDelaySeconds` values on liveness probes). Block workloads missing probes from reaching production namespaces.
 - **Probe parameter guardrails:** Enforce policy constraints on probe parameters to prevent common anti-patterns: `periodSeconds` must be ≥ 5, `failureThreshold` must be ≥ 3, `timeoutSeconds` must be ≥ 2, and `initialDelaySeconds` on `livenessProbe` must be ≥ 10 (to prevent kill-before-ready loops). These are configurable per namespace tier (strict for prod,
+
+
+---
+
+## 🗓️ Added 2026-12-30 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-30 23:42 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes VerticalPodAutoscaler (VPA) adoption at scale — ensuring right-sizing without destabilizing production workloads?
+
+**Key points an interviewer wants to hear:**
+
+- **Mode selection by risk tier:** Run VPA in `Off` or `Initial` mode for stateless production workloads (recommendations consumed by CI/CD pipelines to right-size requests at deploy time) and `Auto` mode only for lower-risk or batch workloads, avoiding in-place evictions on critical services.
+- **Separation from HPA:** Never combine VPA `Auto` mode on the CPU dimension with HPA CPU-based scaling on the same workload — the two controllers fight each other. Use VPA for memory right-sizing alongside HPA for CPU-driven scaling, or use KEDA with custom metrics to side-step the conflict entirely.
+- **Recommendation pipeline:** Export VPA `RecommendationRequest` objects via a custom controller or Goldilocks (Fairwinds) into a recommendations dashboard; surface diffs to teams via GitOps PRs rather than allowing the VPA admission webhook to mutate requests silently.
+- **Admission webhook availability:** VPA's admission webhook is a single point of failure for pod scheduling. Run at least two replicas, configure a `failOpen` policy, and exclude the `kube-system` namespace and VPA's own pods from the webhook to avoid bootstrap deadlocks.
+- **Guardrails:** Set `minAllowed` and `maxAllowed` bounds on every `VerticalPodAutoscaler` object enforced via OPA/Kyverno to prevent unbounded recommendation growth that exhausts node capacity.
+- **Feedback loop:** Compare actual OOMKill rates and throttling metrics (from cAdvisor) before and after VPA recommendations are applied to close the right-sizing loop and validate accuracy over time.
+
+---
+
+### Q: A production EKS cluster's pods are intermittently failing with `kubectl exec` and `kubectl logs` returning `error executing command in container` or `Error from server: error dialing backend: dial tcp <node-IP>:10250` — how do you systematically diagnose and resolve this?
+
+**Key points an interviewer wants to hear:**
+
+- **Port 10250 reachability:** `kubectl exec` and `kubectl logs` tunnel through the API server to the kubelet's HTTPS port 10250 on the node. The first check is security group rules — the EKS-managed control plane security group must have egress to port 10250 on node security groups, and the node security group must allow inbound 10250 from the control plane SG.
+- **NACLs:** Stateless NACLs are a frequent culprit; verify that ephemeral return ports (1024–65535) are allowed in both directions between the control plane ENIs' subnets and the node subnets.
+- **kubelet certificate rotation:** If the node's kubelet serving certificate has expired or is using a self-signed cert that the API server doesn't trust, proxied connections fail. Confirm `--rotate-server-certificates` is enabled and check kubelet logs (`journalctl -u kubelet`) for TLS errors.
+- **Node readiness vs. proxy path:** A node may appear `Ready` (heartbeat working) but still fail exec/log requests if its kubelet is partially degraded. Directly `curl -k https://<node-IP>:10250/healthz` from a pod on the same node to isolate kubelet health from network path.
+- **VPC CNI and ENI limits:** If the node has exhausted its ENI/IP capacity, the kubelet's internal pod-to-API-server tunnel can silently fail. Cross-reference `kubectl describe node` for allocatable IPs and VPC CNI logs.
+- **Remediation:** Fix SG/NACL rules, restart affected kubelets, or cordon-and-drain nodes with certificate issues; implement proactive monitoring of kubelet certificate expiry via CloudWatch or Prometheus `kubelet_certificate_manager_server_ttl_seconds`.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes custom resource definition (CRD) lifecycle safety at scale — ensuring CRD upgrades, schema changes, and removals don't silently break platform stability?
+
+**Key points an interviewer wants to hear:**
+
+- **Structural schema enforcement:** Require `spec.validation.openAPIV3Schema` on every CRD installed in the cluster, enforced via an OPA/Kyverno policy that blocks CRDs without structural schemas. This ensures the API server validates CR payloads and prevents silently malformed objects accumulating.
+- **CRD versioning discipline:** Mandate the `v1` CRD API (not `v1beta1`) and require multiple `versions` entries with `served: true` and `storage: true` flags explicitly managed during migrations. Never remove a version until all CRs have been migrated and the old version is `served: false` for at least one upgrade cycle.
+- **Conversion webhooks:** For schemas with breaking field changes, implement conversion webhooks (backed by a highly-available deployment) to translate between CRD versions transparently. Test conversion webhooks in a staging cluster before promoting.
+- **CRD backup and restore:** Include CRs in Velero backup schedules alongside standard Kubernetes objects; validate that restore procedures re-install CRDs before CR objects to avoid "no kind registered" restore failures.
+- **Change control pipeline:** Manage CRD manifests in Git and apply via CI/CD with a pre-flight check (`kubectl diff`) and a post-apply validation step that queries the API server for the new version and counts existing CRs to confirm backward compatibility.
+- **Orphan detection:** When deprecating a CRD, run a finalizer-based garbage-collection operator that alerts on existing CRs before deletion; deleting a CRD immediately garbage-collects all its CRs — a catastrophic and irreversible action without safeguards.
+- **Multi-cluster rollout:** Roll CRD upgrades through clusters in waves (dev → staging → canary prod → full prod) with automated rollback triggers based on operator error rate metrics.
+
+---
+
+### Q: Behavioral — Your EKS platform team delivers a highly reliable shared cluster platform, but a post-incident review reveals that a single noisy-neighbor workload caused a cluster-wide DNS resolution degradation that lasted 47 minutes before detection. How do you lead the retrospective and redesign the platform's resilience posture?
+
+**Key points an interviewer wants to hear:**
+
+- **Blameless framing:** Open the retrospective by establishing that the contributing team deployed within the platform's published guardrails — the failure is a platform design gap, not a user error. This preserves trust and focuses energy on systemic fixes.
+- **Root cause chain:** Walk through the full causal chain — the noisy workload generated excessive DNS query volume, CoreDNS pods were CPU-throttled (insufficient `resources.limits.cpu`), queries queued and timed out cluster-wide. Document this explicitly in the incident timeline.
+- **Immediate technical remediations:** Right-size CoreDNS resource limits, enable NodeLocal DNSCache to offload cluster-level CoreDNS load, implement per-namespace DNS query rate limiting via CoreDNS plugins, and add HPA or KEDA-based autoscaling for CoreDNS based on query rate metrics.
+- **Detection gap:** 47 minutes to detect indicates missing observability — commit to adding CoreDNS `coredns_dns_request_duration_seconds` latency and error rate dashboards with PagerDuty-integrated alerts at p99 > 200ms and error rate > 1%.
+- **Quota enforcement:** Retrospectively advocate for per-namespace resource quotas and LimitRanges that bound CPU and memory for all workloads — the noisy neighbor likely had no CPU limit — and use Kyverno to block Deployments without resource limits.
+- **Communication:** Send a post-incident summary within 24 hours to affected teams, including timeline, root cause, and committed remediations with owners and due dates. This rebuilds confidence in the platform team's accountability.
+- **Strategic outcome:** Reframe the incident to leadership as evidence for investing in platform observability and multi-tenancy hardening — use it as a forcing function to prioritize the roadmap items the team had already identified but hadn't secured funding for.
