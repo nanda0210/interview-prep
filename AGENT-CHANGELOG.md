@@ -1939,3 +1939,21 @@ _Committed & pushed: yes_
 - A platform team is considering using Gateway API's experimental `Infrastructure` field on `GatewayClass` to provision cloud load balancers via a custom controller. What are the design responsibilities of such a controller, and what failure modes should be anticipated?
 
 _Committed & pushed: yes_
+
+## Run · 2026-12-31 21:12:47
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (7616 chars)
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes PodDisruptionBudget (PDB) correctness at scale — ensuring every stateful and critical workload is protected without blocking cluster operations like node drains or upgrades?
+- A production EKS cluster's pods are intermittently failing with `too many open files` or `failed to create inotify instance: too many open files` errors, but node-level `ulimit` appears unchanged. How do you diagnose and resolve this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes Service mesh (Istio or AWS App Mesh) adoption — ensuring consistent mTLS, observability, and traffic policy without mandating migration timelines teams cannot meet?
+- Behavioral — Your EKS platform team has implemented a rigorous change management process to protect cluster stability, but engineering leadership is now telling you that the process is slowing down critical security patches and your team is seen as a bottleneck. How do you handle this?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (7257 chars)
+- How does Gateway API's `HTTPRoute` interact with Kubernetes `EndpointSlices` versus legacy `Endpoints` objects, and what operational problems can arise when a cluster or controller does not fully support `EndpointSlices`?
+- A multi-tenant cluster uses Gateway API with namespace-scoped `HTTPRoutes`. A tenant reports intermittent 502s that correlate with other tenants deploying new routes. What systemic causes would you investigate, and how would you isolate tenant blast radius?
+- What is the Gateway API `Infrastructure` label and annotation propagation feature on `Gateway`, and what are the security and operational risks of allowing tenants to influence infrastructure resource labels?
+- How does Gateway API handle wildcard hostname matching across `Gateway` listeners and `HTTPRoute` hostnames, and what are the precise precedence and conflict rules when both a wildcard and an exact hostname could match the same request?
+
+_Committed & pushed: yes_

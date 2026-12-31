@@ -4485,3 +4485,67 @@ The root cause is **connection-level vs. request-level load balancing**. When cl
 - Address propagation lag is a common failure mode: the cloud LB may take 2–5 minutes to become addressable, during which `Gateway.status.addresses` is empty and downstream `HTTPRoute` attachment appears pending — expose this via a `Programmed: False / Reason: AddressNotAssigned` condition with an informative message.
 - Drift detection is often overlooked: an operator may manually delete the cloud LB via the console; the controller must detect this on reconcile (e.g., 404 from cloud API) and re-provision or surface an alert rather than silently serving stale status.
 - Security consideration: the controller's service account needs cloud IAM permissions scoped to the minimum required (create/delete/describe LB, manage target groups); overly broad permissions violate least-privilege and are a common audit finding.
+
+
+---
+
+## 🗓️ Added 2026-12-31 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-31 21:12 -->
+
+### Q: How does Gateway API's `HTTPRoute` interact with Kubernetes `EndpointSlices` versus legacy `Endpoints` objects, and what operational problems can arise when a cluster or controller does not fully support `EndpointSlices`?
+
+**Model Answer:**
+
+Gateway API implementations (like Envoy Gateway, Istio, Contour) rely on the data plane to discover backend pod IPs. Modern controllers consume `EndpointSlices` exclusively because they scale better (each slice caps at 100 endpoints vs. one monolithic `Endpoints` object). Key operational points:
+
+- **Controller requirement:** If a Gateway controller is built against the `EndpointSlices` API but `EndpointSliceProxying` is disabled or the `discovery.k8s.io/v1` API group is unavailable (old cluster), the controller may silently see zero endpoints and return 503s even though pods are healthy.
+- **Split-brain risk:** Some controllers watch both; if they reconcile them independently and there is a replication lag between `Endpoints` and `EndpointSlices` (can happen during rapid pod churn), traffic may briefly route to stale IPs.
+- **Topology-aware routing:** `EndpointSlice` hints (zone labels) are what controllers use for topology-aware load balancing. If hints are absent or the `service.kubernetes.io/topology-mode` annotation is not set, the controller falls back to random selection, which may violate latency SLOs.
+- **Debug path:** Check `kubectl get endpointslices -l kubernetes.io/service-name=<svc>` and confirm the controller's logs reference `EndpointSlice` events, not just `Endpoints`. Verify `Programmed` condition is `True` and backend health checks pass.
+
+---
+
+### Q: A multi-tenant cluster uses Gateway API with namespace-scoped `HTTPRoutes`. A tenant reports intermittent 502s that correlate with other tenants deploying new routes. What systemic causes would you investigate, and how would you isolate tenant blast radius?
+
+**Model Answer:**
+
+Intermittent 502s tied to other tenants' deployments point to **control-plane reconciliation contention** or **data-plane reload instability**:
+
+- **Hot reload storms:** Every new `HTTPRoute` admission triggers a data-plane config regeneration. Some implementations (especially those wrapping Envoy xDS) serialize updates; under high churn, a reload that briefly drains in-flight connections causes 502s for all tenants sharing that `Gateway`.
+- **xDS NACK propagation:** A malformed route from another tenant can cause Envoy to NACK an entire config snapshot, temporarily reverting to the previous config or dropping updates for all routes in that gateway.
+- **Shared `Gateway` resource contention:** If all tenants attach to a single `Gateway`, the `attachedRoutes` count grows and the controller must recompute the full merged route table on every change. Investigate controller reconciliation queue depth and latency metrics.
+- **Isolation remediation:** Use separate `Gateway` objects per tenant tier, enforced via `GatewayClass` parametersRef or namespace-level RBAC preventing cross-gateway attachment. Enable graceful reload / incremental xDS (delta xDS) in the implementation to reduce blast radius.
+- **Observability signals:** Watch for spikes in controller reconcile duration, Envoy `update_rejected` stats, and 502 rate correlated with `HTTPRoute` creation events in audit logs.
+
+---
+
+### Q: What is the Gateway API `Infrastructure` label and annotation propagation feature on `Gateway`, and what are the security and operational risks of allowing tenants to influence infrastructure resource labels?
+
+**Model Answer:**
+
+`Gateway.spec.infrastructure.labels` and `Gateway.spec.infrastructure.annotations` (GA in v1.1) allow the `Gateway` author to propagate metadata onto the underlying infrastructure objects (cloud load balancers, `Services`, etc.) that the controller provisions. Key considerations:
+
+- **Intended use cases:** Attaching cloud billing tags, internal cost-center labels, or annotations that trigger external controllers (e.g., `external-dns`, `cert-manager`, cloud IAM binders).
+- **Security risk — label injection:** If tenants can write `Gateway` objects, they can inject arbitrary labels onto cloud resources. A malicious or misconfigured tenant could set labels that match selectors of unrelated infrastructure controllers, causing those controllers to adopt or modify shared resources (e.g., overwriting a shared load balancer's config).
+- **Annotation escalation:** Annotations like `service.beta.kubernetes.io/aws-load-balancer-internal: "false"` can flip a private load balancer public. Implementations should maintain a blocklist or allowlist of propagatable annotation keys.
+- **Mitigation:** Use `ValidatingAdmissionPolicy` (CEL) to restrict which label/annotation keys tenants may set on `Gateway.spec.infrastructure`. The cluster operator (not tenant) should own `GatewayClass` parametersRef defaults that cannot be overridden at the `Gateway` level.
+- **Controller behavior variance:** Not all implementations support this field; check `SupportedFeatures` and validate that unapplied infrastructure metadata is surfaced as a condition rather than silently dropped.
+
+---
+
+### Q: How does Gateway API handle wildcard hostname matching across `Gateway` listeners and `HTTPRoute` hostnames, and what are the precise precedence and conflict rules when both a wildcard and an exact hostname could match the same request?
+
+**Model Answer:**
+
+Hostname matching in Gateway API follows a **most-specific-wins** rule applied at two levels:
+
+1. **Listener-level (Gateway):** A `Gateway` listener's `hostname` field can be an exact name (`app.example.com`), a wildcard (`*.example.com`), or empty (matches all). An `HTTPRoute`'s `parentRef` binds to a listener only if the route's hostname is *more specific than or equal to* the listener's hostname — a route with `app.example.com` can attach to `*.example.com` but not vice versa.
+
+2. **Route-level precedence:** When multiple `HTTPRoute` objects have hostnames that match the same incoming `Host` header, the implementation selects the **most specific** match: exact hostname beats single-level wildcard (`*.example.com`) beats broader wildcards. If two routes tie on hostname specificity, path and header match specificity determine priority (longer/more-specific path wins, then header match count).
+
+3. **Conflict behavior:** Unlike some Ingress controllers that silently merge, Gateway API requires implementations to surface conflicts via `HTTPRoute` status conditions (`Accepted: False`, reason `HostnameConflict` or similar). Both routes may remain in place but only one will be programmed for the conflicting hostname.
+
+4. **Empty hostname edge case:** An `HTTPRoute` with no `hostnames` field inherits all hostnames from its attached listener. If the listener also has no hostname restriction, the route matches all traffic on that listener — a common misconfiguration that inadvertently shadows more specific routes from other tenants.
+
+5. **Operational check:** Always inspect `HTTPRoute.status.parents[].conditions` for `Accepted` and validate with `kubectl describe httproute` to confirm which hostnames were actually programmed by the controller.

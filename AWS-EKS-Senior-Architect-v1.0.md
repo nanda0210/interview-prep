@@ -9287,3 +9287,60 @@ This is a governance gap that requires detective, corrective, and preventive lay
 - **Quota enforcement:** Retrospectively advocate for per-namespace resource quotas and LimitRanges that bound CPU and memory for all workloads — the noisy neighbor likely had no CPU limit — and use Kyverno to block Deployments without resource limits.
 - **Communication:** Send a post-incident summary within 24 hours to affected teams, including timeline, root cause, and committed remediations with owners and due dates. This rebuilds confidence in the platform team's accountability.
 - **Strategic outcome:** Reframe the incident to leadership as evidence for investing in platform observability and multi-tenancy hardening — use it as a forcing function to prioritize the roadmap items the team had already identified but hadn't secured funding for.
+
+
+---
+
+## 🗓️ Added 2026-12-31 (auto-generated · 4 new Q&A)
+
+<!-- agent:2026-12-31 21:12 -->
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes PodDisruptionBudget (PDB) correctness at scale — ensuring every stateful and critical workload is protected without blocking cluster operations like node drains or upgrades?
+
+**Key points an interviewer wants to hear:**
+
+- **Policy enforcement via admission control:** Deploy OPA/Gatekeeper or Kyverno policies that require PDBs to exist for any Deployment, StatefulSet, or DaemonSet with `replicas > 1` and a defined criticality label; block or warn on workloads missing coverage.
+- **Guard against over-restrictive PDBs:** Enforce that `maxUnavailable` or `minAvailable` values never make 100% of pods unavailable during disruptions — a PDB with `minAvailable: N` equal to replica count will permanently block drains and stall node upgrades.
+- **Automated PDB generation:** Provide a platform-level controller or Helm chart helper that auto-generates sensible PDB defaults (e.g., `maxUnavailable: 1` or `minAvailable: 50%`) based on workload replica count, allowing teams to override with explicit values.
+- **Drain simulation testing:** Run `kubectl drain --dry-run` as part of CI/CD pipeline checks and pre-upgrade runbooks to surface PDB-blocking workloads before real node terminations are attempted.
+- **Karpenter / Cluster Autoscaler integration:** Ensure node consolidation and scale-down loops respect PDBs by configuration; monitor `eviction_requests_total` and drain timeout metrics in Prometheus to detect chronic PDB violations slowing autoscaling.
+- **Operational dashboard:** Publish a Grafana view showing all namespaces with zero PDB coverage, PDBs with `disruptionsAllowed: 0` for extended periods, and PDB-blocked node drains, surfaced to both platform and application teams.
+- **Runbook for violations:** Define an escalation path — after a configurable timeout (e.g., 1 hour) of a PDB blocking a drain, the platform team can contact the workload owner, and after a longer timeout invoke a break-glass annotation to force-evict, with an incident filed.
+
+---
+
+### Q: A production EKS cluster's pods are intermittently failing with `too many open files` or `failed to create inotify instance: too many open files` errors, but node-level `ulimit` appears unchanged. How do you diagnose and resolve this?
+
+**Key points an interviewer wants to hear:**
+
+- **Distinguish kernel limits:** `too many open files` can indicate hitting either `fs.file-max` (system-wide file descriptors), `nofile` ulimits (per-process), or — critically for inotify errors — `fs.inotify.max_user_instances` or `fs.inotify.max_user_watches`, which are independent kernel parameters.
+- **inotify exhaustion root cause:** On nodes running many pods each with sidecars (e.g., Fluent Bit, Istio, AWS Distro for OpenTelemetry), each container can consume dozens of inotify instances; at scale, the default `max_user_instances=128` or `max_user_watches=8192` is easily exhausted.
+- **Diagnosis commands:** Run `sysctl fs.inotify.max_user_instances`, `fs.inotify.max_user_watches`, and `cat /proc/sys/fs/inotify/nr_inotify_instances` on affected nodes. Use `find /proc/*/fd -lname 'anon_inode:inotify' 2>/dev/null | wc -l` to count live inotify consumers.
+- **Node-level fix via DaemonSet or launch template:** Apply a privileged DaemonSet that runs `sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=524288`, or embed these values in the EKS-managed node group launch template under `userData` with `echo` to `/etc/sysctl.d/`.
+- **Karpenter NodeClass remediation:** Set `spec.kubeletConfiguration` or inject sysctl tuning via `userData` in `EC2NodeClass` so newly provisioned nodes inherit correct limits automatically.
+- **Long-term mitigation:** Audit sidecar count per node using `kubectl get pods --all-namespaces -o json | jq` aggregations; consider bin-packing sidecars more efficiently or using node-level log collectors (DaemonSet) instead of per-pod sidecars where appropriate.
+- **Alerting:** Add a node-level Prometheus alert on `node_filefd_allocated / node_filefd_maximum > 0.85` and a custom metric scraping `/proc/sys/fs/inotify/nr_inotify_instances` to catch this before pods start failing.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes Service mesh (Istio or AWS App Mesh) adoption — ensuring consistent mTLS, observability, and traffic policy without mandating migration timelines teams cannot meet?
+
+**Key points an interviewer wants to hear:**
+
+- **Phased injection model:** Use namespace-level `istio-injection: enabled` labels (or App Mesh annotation equivalents) as the opt-in gate; enforce via Kyverno that new namespaces created by platform onboarding workflows have injection enabled, while legacy namespaces get a time-boxed exemption tracked in a registry.
+- **mTLS in PERMISSIVE then STRICT:** Start mesh-wide `PeerAuthentication` in `PERMISSIVE` mode, allowing plaintext during migration, then use a Kyverno or OPA policy to block new namespaces from opting out of `STRICT` after a defined date, while legacy namespaces have documented exemptions.
+- **Golden path Helm chart:** Provide a platform Helm chart that pre-wires `DestinationRule` (mTLS mode), `VirtualService` (retries, timeouts), and `AuthorizationPolicy` (default-deny + explicit allow) stubs, reducing team effort to configure mesh features correctly.
+- **Observability as an incentive:** Demonstrate value early by enabling Kiali, Jaeger/X-Ray tracing, and Prometheus service-level metrics on opted-in namespaces automatically, making mesh adoption a feature grant rather than a compliance burden.
+- **Traffic policy guardrails:** Enforce via admission webhook that any `VirtualService` retryPolicy does not set `attempts > 5` without a corresponding timeout — preventing retry storms; validate `DestinationRule` host values match actual services to avoid silent misconfigurations.
+- **Migration tooling:** Use `istioctl analyze` in CI pipelines to surface mesh misconfigurations before merge; integrate `ksniff` or Hubble (if Cilium) for teams debugging mTLS handshake failures during onboarding.
+- **Escape hatch policy:** Define a `mesh-exemption` annotation + CRD that workload owners can request with a business justification and expiry date; platform team approves, Kyverno enforces the expiry by alerting or blocking renewal.
+
+---
+
+### Q: Behavioral — Your EKS platform team has implemented a rigorous change management process to protect cluster stability, but engineering leadership is now telling you that the process is slowing down critical security patches and your team is seen as a bottleneck. How do you handle this?
+
+**Key points an interviewer wants to hear:**
+
+- **Acknowledge the tension openly:** Recognize that this is a real and valid organizational friction — a process that equally delays a low-risk feature and a critical CVE patch is not well-calibrated, and leadership's concern is legitimate.
+- **Risk-tier the change process:** Propose and implement a tiered change model — Tier 1 (routine) goes through standard review, Tier 2 (security patches, CVEs with CVSS ≥ 7) has an accelerated 2-hour review window with a designated on-call approver, Tier 3 (active exploit, severity 9+) has a break-glass path with post-hoc review.
+- **Automate the low-risk cases:** Use tools like `eksctl` drift detection, Renovate/Dependabot for addon version PRs, and automated canary pipelines so that add-on patch upgrades (e.g., CoreDNS, kube-proxy, VPC CNI)
