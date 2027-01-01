@@ -4549,3 +4549,86 @@ Hostname matching in Gateway API follows a **most-specific-wins** rule applied a
 4. **Empty hostname edge case:** An `HTTPRoute` with no `hostnames` field inherits all hostnames from its attached listener. If the listener also has no hostname restriction, the route matches all traffic on that listener — a common misconfiguration that inadvertently shadows more specific routes from other tenants.
 
 5. **Operational check:** Always inspect `HTTPRoute.status.parents[].conditions` for `Accepted` and validate with `kubectl describe httproute` to confirm which hostnames were actually programmed by the controller.
+
+
+---
+
+## 🗓️ Added 2027-01-01 (auto-generated · 4 new Q&A)
+
+<!-- agent:2027-01-01 21:35 -->
+
+### Q: How does Gateway API's `HTTPRoute` `timeout` field interact with streaming responses (e.g., Server-Sent Events or chunked transfer encoding), and what are the pitfalls?
+
+**Model Answer:**
+
+Gateway API `HTTPRoute` timeouts (`timeouts.request` and `timeouts.backendRequest`) measure wall-clock time from request start to response completion. For streaming responses (SSE, chunked transfer, WebSocket-like long-polls), the connection is intentionally long-lived, so a finite `timeouts.request` will terminate healthy streams prematurely once the deadline is reached.
+
+Key pitfalls and guidance:
+
+- **`timeouts.request` vs `timeouts.backendRequest`:** `request` covers the full client→gateway→backend→client cycle; `backendRequest` covers only the gateway→backend leg. For streaming, both can cause premature termination.
+- **Implementation behavior varies:** Some controllers (e.g., Envoy-based) reset the stream with a `408` or TCP RST; others silently close the connection. Clients see this as an unexpected EOF.
+- **Workaround options:** Set `timeouts.request` to `0` (which many implementations interpret as "no timeout") for routes serving streaming endpoints, or split streaming paths into a dedicated `HTTPRoute` rule with no timeout, while keeping strict timeouts on non-streaming rules.
+- **Infrastructure-level idle timeouts still apply:** Even with no `HTTPRoute` timeout, the cloud load balancer or proxy in front may impose its own idle timeout (e.g., AWS ALB default 60 s). This must be tuned independently.
+- **Behavioral gap in spec:** The Gateway API spec does not define special streaming semantics; platform teams must document per-route timeout policy and test with actual streaming clients during conformance validation.
+
+---
+
+### Q: A platform team wants to use Gateway API to expose services over both HTTP/2 and HTTP/3 (QUIC). What are the current limitations, and how would you design for it?
+
+**Model Answer:**
+
+Gateway API currently has no first-class `protocol: HTTP3` or QUIC listener type in the stable API surface. HTTP/2 is generally handled transparently for TLS listeners (via ALPN negotiation), but HTTP/3 requires UDP/QUIC support that most implementations treat as implementation-specific configuration via `GatewayClass` `parametersRef` or vendor annotations.
+
+Design approach and limitations:
+
+- **HTTP/2:** Works automatically on `HTTPS` listeners when the backend supports h2; use `appProtocol: kubernetes.io/h2c` on the `Service` port to signal h2c (cleartext HTTP/2) to the gateway for backend connections.
+- **HTTP/3 / QUIC:** Requires the implementation to open a UDP port alongside TCP 443. Currently expressed via implementation-specific `parametersRef` (e.g., Envoy Gateway's `EnvoyProxy` CRD). No portable Gateway API abstraction exists yet.
+- **Alt-Svc header:** The implementation must inject `Alt-Svc: h3=":443"` response headers to advertise QUIC to browsers; this is not yet a standard Gateway API `ResponseHeaderModifier` pattern and must be confirmed per-implementation.
+- **Firewall/infrastructure:** UDP 443 must be open through cloud security groups and load balancers—commonly overlooked when migrating from TCP-only configurations.
+- **Fallback:** Design routes so HTTP/1.1 and HTTP/2 clients continue to work; QUIC should be additive, not a hard dependency.
+- **Roadmap:** Track the Gateway API `BackendProtocol` and future `ListenerProtocol` extensions; avoid building deep implementation-specific logic that blocks a future portable upgrade path.
+
+---
+
+### Q: Explain how Gateway API's `HTTPRoute` precedence rules interact with a `Gateway` that merges routes from multiple namespaces. What failure modes arise, and how would you prevent them?
+
+**Model Answer:**
+
+When a `Gateway` allows routes from multiple namespaces (via `listeners[].allowedRoutes.namespaces.from: All` or `Selector`), routes from different namespaces can attach to the same listener. The Gateway API specification defines match precedence: more specific matches (longer path prefix, exact over prefix over regex, more header matches) win regardless of namespace. There is **no namespace-level priority knob** in the stable API.
+
+Failure modes:
+
+- **Silent shadowing:** A tenant's exact-match route `/api/v1/health` in namespace A supersedes another tenant's prefix-match `/api` in namespace B for that path—the namespace-B team sees unexpected 404s for that subpath with no obvious cause.
+- **Hostname conflicts:** Two `HTTPRoute`s in different namespaces claim the same hostname and overlapping paths; behavior is implementation-defined when matches are truly equal (same specificity). The spec says implementations should return `409`-equivalent status on the route, but not all do.
+- **Cross-tenant information leakage:** A misconfigured `HTTPRoute` in one tenant namespace can accidentally intercept traffic destined for another tenant if path specificity allows it.
+
+Prevention strategies:
+
+- Use **dedicated `Gateway` per tenant** or per team rather than shared multi-tenant listeners, accepting higher infrastructure cost for stronger isolation.
+- Apply **OPA/Kyverno admission policies** to restrict which hostnames and path prefixes each namespace may claim, validated against a central registry.
+- Monitor `RouteParentStatus` conditions (`ResolvedRefs`, `Accepted`) for each attached route and alert on `PartiallyInvalid` or conflicting status.
+- Leverage `ReferenceGrant` and namespace selectors conservatively; prefer an allowlist of specific namespaces over `from: All`.
+
+---
+
+### Q: A security audit flags that your Kubernetes Ingress (NGINX) is exposing the `Server: nginx` and `X-Powered-By` response headers. How do you suppress these in Gateway API, and how does the approach differ from the Ingress annotation method?
+
+**Model Answer:**
+
+**Ingress (NGINX) approach:** Suppress headers via controller-specific annotations or ConfigMap keys—e.g., `nginx.ingress.kubernetes.io/configuration-snippet` with `more_clear_headers 'Server';` or the `hide-headers` ConfigMap option. This is non-portable and tightly coupled to the NGINX controller version.
+
+**Gateway API approach:**
+
+1. **`ResponseHeaderModifier` filter on `HTTPRoute`:** Add a `remove` entry for each header in the route's `filters` list. This is portable across any conformant implementation that supports `ResponseHeaderModifier` (a Core-conformance feature):
+   ```yaml
+   filters:
+     - type: ResponseHeaderModifier
+       responseHeaderModifier:
+         remove:
+           - Server
+           - X-Powered-By
+   ```
+2. **Scope:** Apply at the route rule level (affects specific paths) or duplicate across all rules for blanket removal. There is no single "global default filter" on a `Gateway` object in the stable API—each `HTTPRoute` rule must declare its own filters.
+3. **Implementation-level suppression:** Some controllers suppress `Server` at the proxy layer regardless (Envoy strips or replaces it by default). Confirm actual behavior with `curl -I` after deployment; don't assume filter application.
+4. **`PolicyAttachment` extension:** Some implementations offer a vendor `SecurityPolicy` CRD (e.g., Envoy Gateway) attachable to a `Gateway` or `HTTPRoute` that strips headers globally—more ergonomic for platform-wide enforcement but not portable.
+5. **Audit gap:** Unlike Ingress annotations that are visible on the `Ingress` object itself, Gateway API filters are embedded in `HTTPRoute` YAML; ensure your policy-as-code pipeline scans `HTTPRoute` resources and enforces mandatory `remove` entries via admission webhooks.

@@ -1957,3 +1957,21 @@ _Committed & pushed: yes_
 - How does Gateway API handle wildcard hostname matching across `Gateway` listeners and `HTTPRoute` hostnames, and what are the precise precedence and conflict rules when both a wildcard and an exact hostname could match the same request?
 
 _Committed & pushed: yes_
+
+## Run · 2027-01-01 21:35:43
+
+**2 file(s) updated** by sub-agents:
+
+### 📄 AWS-EKS-Senior-Architect-v1.0.md  ·  +4 Q&A  (8109 chars)
+- A production EKS cluster's pods are intermittently failing with `dial tcp: lookup <service>.<namespace>.svc.cluster.local: no such host` errors, but only for newly deployed services — existing services resolve fine. How do you diagnose and fix this?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes cluster-wide observability maturity — ensuring every team's workloads produce consistent, actionable metrics, logs, and traces without mandating a single opinionated stack?
+- Behavioral — Your EKS platform team has just been given a hard 90-day deadline to achieve SOC 2 Type II readiness across all production clusters. The scope is much larger than initially scoped and the team is already at capacity. How do you lead this effort?
+- How do you design an EKS strategy for managing and enforcing workload-level Kubernetes cluster federation and control-plane-as-code — ensuring that dozens of EKS clusters across accounts and regions are provisioned, configured, and drifted-from-desired-state detected in a fully automated, auditable way?
+
+### 📄 Kubernetes-Ingress-and-Gateway-API.md  ·  +4 Q&A  (7651 chars)
+- How does Gateway API's `HTTPRoute` `timeout` field interact with streaming responses (e.g., Server-Sent Events or chunked transfer encoding), and what are the pitfalls?
+- A platform team wants to use Gateway API to expose services over both HTTP/2 and HTTP/3 (QUIC). What are the current limitations, and how would you design for it?
+- Explain how Gateway API's `HTTPRoute` precedence rules interact with a `Gateway` that merges routes from multiple namespaces. What failure modes arise, and how would you prevent them?
+- A security audit flags that your Kubernetes Ingress (NGINX) is exposing the `Server: nginx` and `X-Powered-By` response headers. How do you suppress these in Gateway API, and how does the approach differ from the Ingress annotation method?
+
+_Committed & pushed: yes_

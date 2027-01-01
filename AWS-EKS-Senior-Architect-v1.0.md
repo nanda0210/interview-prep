@@ -9344,3 +9344,59 @@ This is a governance gap that requires detective, corrective, and preventive lay
 - **Acknowledge the tension openly:** Recognize that this is a real and valid organizational friction — a process that equally delays a low-risk feature and a critical CVE patch is not well-calibrated, and leadership's concern is legitimate.
 - **Risk-tier the change process:** Propose and implement a tiered change model — Tier 1 (routine) goes through standard review, Tier 2 (security patches, CVEs with CVSS ≥ 7) has an accelerated 2-hour review window with a designated on-call approver, Tier 3 (active exploit, severity 9+) has a break-glass path with post-hoc review.
 - **Automate the low-risk cases:** Use tools like `eksctl` drift detection, Renovate/Dependabot for addon version PRs, and automated canary pipelines so that add-on patch upgrades (e.g., CoreDNS, kube-proxy, VPC CNI)
+
+
+---
+
+## 🗓️ Added 2027-01-01 (auto-generated · 4 new Q&A)
+
+<!-- agent:2027-01-01 21:34 -->
+
+### Q: A production EKS cluster's pods are intermittently failing with `dial tcp: lookup <service>.<namespace>.svc.cluster.local: no such host` errors, but only for newly deployed services — existing services resolve fine. How do you diagnose and fix this?
+
+**Key diagnostic steps and root causes:**
+
+- **CoreDNS negative caching:** Kubernetes CoreDNS caches NXDOMAIN responses; if a pod queries before the Service/Endpoints object is fully propagated, the negative cache TTL (default 30 s) causes subsequent lookups to fail even after the object exists — tune `negttl` in the CoreDNS ConfigMap or reduce it to 5 s.
+- **DNS propagation race:** The kubelet injects `resolv.conf` into pods at start time; if the application resolves the name before the Service object is created (e.g., an init container or fast-starting app), it receives NXDOMAIN and caches it internally — enforce readiness gates or use retry logic in applications.
+- **ndots and search domain exhaustion:** With `ndots:5`, a short name triggers up to 8 DNS queries through the search list before returning NXDOMAIN; under high DNS load CoreDNS may drop queries — verify CoreDNS HPA/KEDA scaling and check `coredns_dns_requests_total` and `coredns_dns_responses_total` metrics for error spikes.
+- **CoreDNS pod churn during deployment:** If CoreDNS pods were rolling-restarted at the same time as the new service deployed, DNS resolution may briefly degrade — ensure CoreDNS has a PDB (`minAvailable: 1`) and uses `RollingUpdate` with `maxUnavailable: 0`.
+- **AWS VPC DNS throttling:** At scale, node-level DNS queries hit the 1,024 PPS per ENI VPC DNS limit; nodelocal DNSCache (NodeLocal DNSCache DaemonSet) dramatically reduces VPC DNS traffic by caching at node level.
+- **Fix checklist:** Deploy NodeLocal DNSCache, set CoreDNS `negttl` ≤ 5 s, right-size CoreDNS replicas with HPA on `coredns_dns_requests_total`, add PDB, and instrument applications to retry transient DNS failures with exponential back-off.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes cluster-wide observability maturity — ensuring every team's workloads produce consistent, actionable metrics, logs, and traces without mandating a single opinionated stack?
+
+**Architecture and enforcement approach:**
+
+- **Define an observability contract, not an implementation:** Publish a spec (as an OPA/Gatekeeper policy or internal RFC) that requires every workload to expose a `/metrics` endpoint on a declared port, emit structured JSON logs to stdout/stderr, and propagate standard trace headers (W3C `traceparent` or B3) — teams choose their instrumentation library.
+- **Sidecar/DaemonSet collection layer:** Deploy a vendor-neutral collection tier — ADOT (AWS Distro for OpenTelemetry) Collector as a DaemonSet for metrics and traces, and Fluent Bit DaemonSet for logs — so workloads only need to write to stdout or expose Prometheus endpoints; no SDK coupling to a backend.
+- **Automated ServiceMonitor/PodMonitor injection:** Use a MutatingWebhookConfiguration to inject a Prometheus `ServiceMonitor` CRD when a pod exposes `prometheus.io/scrape: "true"` annotations, ensuring metrics are collected without per-team Helm chart changes.
+- **Centralized backends with team-scoped tenancy:** Ship to Amazon Managed Prometheus (AMP) with workspace-per-environment segregation, Amazon OpenSearch or CloudWatch Logs Insights for logs (using log group per namespace), and AWS X-Ray or Grafana Tempo for traces — each backend supports IAM-based access control so teams only query their own data.
+- **Compliance scoring in CI/CD:** Build an observability scorecard (missing `/metrics`, no structured logging, no trace header propagation) that runs as a GitHub Actions step and as a nightly Kubernetes Job scanning live Deployments — results feed a team maturity dashboard in Grafana.
+- **Golden signals SLO enforcement:** Require every Deployment to have at least one SLO defined as a Prometheus recording rule (e.g., error rate, latency p99) and a matching Alertmanager route; the platform team provides a curated Helm library chart with pre-built rules teams can import and parameterize.
+- **Escape hatch for legacy workloads:** For apps that cannot emit structured logs, deploy a Fluent Bit parser plugin that normalizes legacy log formats into JSON before shipping — document the parser library and accept PRs from teams.
+
+---
+
+### Q: Behavioral — Your EKS platform team has just been given a hard 90-day deadline to achieve SOC 2 Type II readiness across all production clusters. The scope is much larger than initially scoped and the team is already at capacity. How do you lead this effort?
+
+**What interviewers want to hear:**
+
+- **Ruthless scoping with the auditor upfront:** Immediately engage the external auditor and internal compliance team to map the actual EKS control set (CC6, CC7, CC8 in SOC 2 Common Criteria) — many controls (encryption at rest, IAM, VPC isolation) are already inherited from AWS and can be evidenced via AWS Artifact and Config conformance packs rather than custom tooling.
+- **Gap analysis as a sprint 0 artifact:** Run a structured gap assessment against the CIS EKS Benchmark using `kube-bench` and AWS Security Hub's EKS standard — output a prioritized backlog with risk-weighted effort scores so leadership can make informed trade-off decisions if capacity forces descoping.
+- **Delegate with clear ownership:** Assign each SOC 2 control domain to a named engineer as DRI (Directly Responsible Individual), create a shared Confluence tracker with evidence artifact status, and run a 15-minute daily standup solely on compliance blockers — protect the rest of the team's capacity for reliability work.
+- **Automate evidence collection from day one:** Use AWS Config rules, CloudTrail Lake queries, and a custom Kubernetes audit log exporter to produce durable, timestamped evidence records automatically — manual evidence gathering does not scale and introduces audit risk near the Type II observation window end.
+- **Communicate risk clearly upward:** If the 90-day timeline is genuinely unrealistic after scoping, present a written risk memo to the VP/CISO with three options (full scope at risk, reduced scope on time, or extended timeline with full scope) — own the recommendation rather than silently absorbing an impossible deadline.
+- **Post-audit institutionalization:** Commit to embedding compliance controls as platform primitives (OPA policies, AWS Config rules, automated access reviews) so future audits are continuous rather than sprint-based.
+
+---
+
+### Q: How do you design an EKS strategy for managing and enforcing workload-level Kubernetes cluster federation and control-plane-as-code — ensuring that dozens of EKS clusters across accounts and regions are provisioned, configured, and drifted-from-desired-state detected in a fully automated, auditable way?
+
+**Architecture and key design decisions:**
+
+- **Infrastructure-as-code layer (Terraform / CDK):** Model each EKS cluster as a parameterized Terraform module stored in a central `clusters/` monorepo; cluster configuration (version, node group types, add-on versions, VPC CIDR blocks) is expressed as YAML-driven Terragrunt inputs — `git blame` on any input file is the full audit trail.
+- **GitOps for cluster-level add-ons:** Use a Fleet GitOps pattern (Flux `Kustomization` with cluster selectors, or ArgoCD `ApplicationSets` with a cluster generator) where a single Git repo contains the desired add-on manifests for every cluster — `coredns/`, `karpenter/`, `aws-load-balancer-controller/` Helm releases are applied uniformly and deviations are auto-remediated.
+- **Drift detection pipeline:** Run `terraform plan` as a scheduled GitHub Actions or CodePipeline job (nightly or on push) against every cluster's Terragrunt stack; non-zero plan output triggers a PagerDuty alert and a Jira ticket — drift is never silently accepted.
+- **Cluster metadata registry:** Maintain a lightweight cluster registry (a D
